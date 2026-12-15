@@ -1,0 +1,10 @@
+{
+  "timeSeries": [
+    {
+      "points": [
+        { "interval": { "endTime": "2026-12-15T06:00:00Z" }, "value": { "int64Value": "5242880" } },
+        { "interval": { "endTime": "2026-12-14T06:00:00Z" }, "value": { "int64Value": "5000000" } }
+      ]
+    }
+  ]
+}

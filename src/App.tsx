@@ -58,6 +58,8 @@ export function App() {
         const store = new HouseholdStore(db, user.uid);
         store.start();
         storeRef.current = store;
+        // Demo/test builds only: lets the local scale test inspect listener scope. Never in release.
+        if (getConfig().mode === 'demo') (window as unknown as { __mpDebug?: HouseholdStore }).__mpDebug = store;
         setGate({ kind: 'ready', store });
         void store.warm(todayKey(String(snap.get('timeZone') ?? 'Europe/London')));
       } catch (e) {
