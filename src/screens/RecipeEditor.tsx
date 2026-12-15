@@ -90,6 +90,7 @@ function EditorForm({
   const [fieldsOpen, setFieldsOpen] = useState(false);
   const [confirmLeave, setConfirmLeave] = useState<string | null>(null);
   const [conflict, setConflict] = useState(false);
+  const [reorderIng, setReorderIng] = useState(false);
   const saving = useRef(false);
   const formId = useId();
   const dirty = !draftsEqual(draft, source);
@@ -251,10 +252,14 @@ function EditorForm({
           Ingredients
         </h2>
       )}
-      <div className="ing-head" aria-hidden="true">
-        <span>Ingredient</span>
-        <span>Qty</span>
-        <span>Unit</span>
+      <div className="ing-toolbar">
+        {!reorderIng && (
+          <div className="ing-head" aria-hidden="true">
+            <span>Ingredient</span>
+            <span>Qty</span>
+            <span>Unit</span>
+          </div>
+        )}
       </div>
       {errors.ingredients && (
         <p className="form-error" tabIndex={-1}>
@@ -263,9 +268,10 @@ function EditorForm({
       )}
       <ReorderList
         items={draft.ingredients}
+        reorderMode={reorderIng}
         onMove={(from, to) => update((d) => ({ ...d, ingredients: moveItem(d.ingredients, from, to) }))}
         itemLabel={(r, i) => r.name || `ingredient ${i + 1}`}
-        render={(r, i, handle) => (
+        render={(r, i) => (
           <div className="ing-row" data-testid="ing-row">
             <input className="ing-name" aria-label={`Ingredient ${i + 1} name`} value={r.name} onChange={(e) => setRow(r.id, { name: e.target.value })} aria-invalid={!!errors.rows?.[r.id]} />
             {r.text !== null ? (
@@ -295,12 +301,18 @@ function EditorForm({
             <button type="button" className="remove-btn" aria-label={`Remove ${r.name || `ingredient ${i + 1}`}`} onClick={() => update((d) => ({ ...d, ingredients: d.ingredients.filter((x) => x.id !== r.id) }))}>
               <IconMinusCircle size={22} />
             </button>
-            {handle}
             {errors.rows?.[r.id] && <span className="form-error row-error">{errors.rows[r.id]}</span>}
           </div>
         )}
       />
-      {layout !== 'tablet' && <AddButton label="Add ingredient" onClick={() => addIngredient()} wide />}
+      <div className="ing-actions">
+        {layout !== 'tablet' && !reorderIng && <AddButton label="Add ingredient" onClick={() => addIngredient()} wide />}
+        {draft.ingredients.length > 1 && (
+          <button type="button" className="text-btn small" aria-pressed={reorderIng} onClick={() => setReorderIng(!reorderIng)}>
+            {reorderIng ? 'Done reordering' : 'Reorder ingredients'}
+          </button>
+        )}
+      </div>
     </section>
   );
 
@@ -409,7 +421,7 @@ function EditorForm({
           </div>
         )}
         {layout === 'split' ? (
-          <div className="two-pane editor-split">
+          <div className="editor-panes">
             <div className="pane">
               {basics}
               {ingredients}
@@ -508,11 +520,14 @@ function ReorderList<T extends { id: string }>({
   onMove,
   render,
   itemLabel,
+  reorderMode = false,
 }: {
   items: T[];
   onMove: (from: number, to: number) => void;
   render: (item: T, index: number, handle: React.ReactNode) => React.ReactNode;
   itemLabel: (item: T, index: number) => string;
+  /** Explicit reorder mode: rows show the label with visible Move up / Move down buttons. */
+  reorderMode?: boolean;
 }) {
   const [open, setOpen] = useState<string | null>(null);
   const listRef = useRef<HTMLOListElement>(null);
@@ -586,7 +601,19 @@ function ReorderList<T extends { id: string }>({
           );
           return (
             <li key={item.id} data-row-id={item.id}>
-              {render(item, i, handle)}
+              {reorderMode ? (
+                <div className="reorder-row">
+                  <span className="reorder-label">{label}</span>
+                  <button type="button" className="round-btn small" aria-label={`Move ${label} up`} disabled={i === 0} onClick={() => move(i, i - 1, label)}>
+                    <IconChevronUp size={18} />
+                  </button>
+                  <button type="button" className="round-btn small" aria-label={`Move ${label} down`} disabled={i === items.length - 1} onClick={() => move(i, i + 1, label)}>
+                    <IconChevronDown size={18} />
+                  </button>
+                </div>
+              ) : (
+                render(item, i, handle)
+              )}
             </li>
           );
         })}

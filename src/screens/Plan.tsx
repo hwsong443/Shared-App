@@ -3,7 +3,6 @@ import { useStore, useToday, useUi } from '../data/context';
 import { useDay, useMealsRange } from '../data/hooks';
 import { mealId } from '../data/paths';
 import {
-  addDays,
   addMonths,
   formatAccessible,
   formatLong,
@@ -140,9 +139,6 @@ function WeekStrip({ selected, onSelect, today }: { selected: string; onSelect: 
   const keys = weekKeys(selected);
   return (
     <div className="week-strip-wrap">
-      <RoundButton label="Previous week" className="small ghost" onClick={() => onSelect(addDays(selected, -7))}>
-        <IconChevronLeft size={18} />
-      </RoundButton>
       <ul className="week-strip" aria-label="Week">
         {keys.map((k) => {
           const planned = (['lunch', 'dinner'] as const).filter((s) => store.meals.get(mealId(k, s))?.recipeId);
@@ -168,9 +164,6 @@ function WeekStrip({ selected, onSelect, today }: { selected: string; onSelect: 
           );
         })}
       </ul>
-      <RoundButton label="Next week" className="small ghost" onClick={() => onSelect(addDays(selected, 7))}>
-        <IconChevronRight size={18} />
-      </RoundButton>
     </div>
   );
 }

@@ -77,16 +77,26 @@ export function ShopRow({ row, dateKey, onDetails, sourceStyle = 'tags' }: { row
           {sourceStyle === 'names' && <span className="shop-src">{srcNames}</span>}
         </span>
       </label>
-      <span className="shop-amount" id={`amt-${row.key}`}>
-        {amount}
-        {row.kind === 'generated' && row.remainingLabel && <span className="remaining">{row.remainingLabel}</span>}
-        {row.kind === 'generated' && row.adjusted && <span className="remaining">adjusted</span>}
-      </span>
-      {onDetails && (
-        <button type="button" className="row-more" aria-label={`Edit ${row.label}`} onClick={() => onDetails(row)}>
-          <IconChevronRight size={18} />
-        </button>
-      )}
+      {(() => {
+        const content = (
+          <>
+            <span className="amt-main">{amount}</span>
+            {row.kind === 'generated' && row.remainingLabel && <span className="remaining">{row.remainingLabel}</span>}
+            {row.kind === 'generated' && row.adjusted && <span className="remaining">adjusted</span>}
+          </>
+        );
+        // The amount doubles as the (visible, labelled) button for editing this row.
+        return onDetails ? (
+          <button type="button" className="shop-amount as-button" id={`amt-${row.key}`} aria-label={`Edit ${row.label}, ${amount}`} onClick={() => onDetails(row)}>
+            <span className="amt-stack">{content}</span>
+            <IconChevronRight size={16} />
+          </button>
+        ) : (
+          <span className="shop-amount" id={`amt-${row.key}`}>
+            {content}
+          </span>
+        );
+      })()}
     </li>
   );
 }

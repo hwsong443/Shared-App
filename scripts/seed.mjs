@@ -86,7 +86,7 @@ export async function seed(o) {
 }
 
 // CLI
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (typeof process !== 'undefined' && import.meta.url === `file://${process.argv[1]}`) {
   const arg = (n, d) => {
     const i = process.argv.indexOf(`--${n}`);
     return i > 0 ? process.argv[i + 1] : d;

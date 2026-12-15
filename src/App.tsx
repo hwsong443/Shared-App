@@ -140,7 +140,7 @@ function Nav({ placement }: { placement: 'bottom' | 'rail-left' | 'rail-right' }
   const { path } = useLocation();
   const active = activeTab(path);
   return (
-    <nav className={`nav nav-${placement}`} aria-label="Primary">
+    <nav className={`nav ${placement === 'bottom' ? 'bar-bottom' : placement}`} aria-label="Primary">
       {placement !== 'bottom' && (
         <div className="rail-status">
           <SyncBadge compact />
