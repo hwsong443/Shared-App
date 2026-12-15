@@ -15,7 +15,11 @@ const authHost = process.env.FIREBASE_AUTH_EMULATOR_HOST ?? '127.0.0.1:9199';
 assertDemoTarget(projectId, fsHost, authHost);
 if (!process.env.FIRESTORE_EMULATOR_HOST) throw new Error('Run via “npm run test:scale” so isolated emulators are started.');
 
-const report = { generatedAt: new Date().toISOString(), measured: {}, projected: {}, simulated: [] };
+const report = { generatedAt: new Date().toISOString(), measured: {}, projected: {}, simulated: [], problems: [] };
+const save = () => {
+  mkdirSync('.local', { recursive: true });
+  writeFileSync('.local/scale-report.json', JSON.stringify(report, null, 2));
+};
 const t = () => performance.now();
 
 await clearFirestore(fsHost, projectId);
@@ -60,7 +64,7 @@ try {
   const before = await snapshot();
   await page.goto('http://localhost:4175/plan?d=2021-06-15');
   await page.getByTestId('plan').waitFor();
-  await page.waitForTimeout(2000);
+  await page.getByTestId('meal-dinner').getByText(/Recipe \d+/).waitFor({ timeout: 60_000 });
   const after = await snapshot();
   report.measured.openingOneHistoricDay = { mealsInMemoryBefore: before?.meals, mealsInMemoryAfter: after?.meals, readsDelta: (after?.readsCounted ?? 0) - (before?.readsCounted ?? 0), note: 'Meals loaded are bounded to the visible week/month, not the ten-year archive.' };
   if ((after?.meals ?? 0) > 120) throw new Error(`Opening a date loaded ${after.meals} meals — listener scope is not bounded.`);
@@ -72,13 +76,23 @@ try {
   report.simulated.push('Reconnect simulated with Playwright setOffline (not a real radio).');
   report.measured.localStorageEstimate = await page.evaluate(async () => (await navigator.storage.estimate()).usage ?? null);
 
-  // Backup of the full ten-year history.
+  save();
+  // Backup of the full ten-year history (capped so a slow emulator can't hang the run).
   await page.goto('http://localhost:4175/settings/backup');
   t0 = t();
-  const [dl] = await Promise.all([page.waitForEvent('download', { timeout: 600_000 }), page.getByTestId('export').click()]);
+  const budgetMs = Number(process.env.MP_EXPORT_BUDGET_MS ?? 480_000);
+  const [dl] = await Promise.all([page.waitForEvent('download', { timeout: budgetMs }).catch(() => null), page.getByTestId('export').click()]);
+  if (!dl) {
+    const progress = await page.getByRole('status').filter({ hasText: 'Downloading' }).first().textContent().catch(() => null);
+    report.measured.backupExport = { finished: false, budgetSeconds: budgetMs / 1000, lastProgress: progress };
+    report.problems.push('Full ten-year export did not finish within the time budget against the local emulator; see lastProgress.');
+    save();
+    throw new Error('export budget exceeded');
+  }
   const path = await dl.path();
   const size = readFileSync(path).length;
-  report.measured.backupExport = { seconds: +((t() - t0) / 1000).toFixed(1), MiB: +(size / 2 ** 20).toFixed(1) };
+  report.measured.backupExport = { finished: true, seconds: +((t() - t0) / 1000).toFixed(1), MiB: +(size / 2 ** 20).toFixed(1) };
+  save();
 
   // Resumable import: interrupt the scan with a reload and confirm it continues from its checkpoint.
   await page.getByTestId('import-file').setInputFiles(path);
@@ -88,11 +102,13 @@ try {
   const firstProgress = await page.getByText(/Checking existing data: [\d,]+/).first().textContent({ timeout: 120_000 });
   report.measured.importResume = { firstProgressAfterReload: firstProgress, note: 'A value above 300 shows the scan resumed from its IndexedDB checkpoint rather than restarting.' };
   report.simulated.push('Interruption simulated by reloading the page mid-scan.');
+} catch (e) {
+  report.problems.push(String(e.message ?? e));
 } finally {
+  save();
   await browser.close();
   server.kill('SIGINT');
 }
 
-mkdirSync('.local', { recursive: true });
-writeFileSync('.local/scale-report.json', JSON.stringify(report, null, 2));
 console.info('\nScale report (.local/scale-report.json):\n', JSON.stringify(report, null, 2));
+if (report.problems.length) process.exit(1);
