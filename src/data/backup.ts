@@ -254,8 +254,10 @@ export class ImportRunner {
   private async load(): Promise<ImportJob> {
     if (this.job) return this.job;
     const saved = await this.jobs.get<ImportJob>('import');
+    // Resume only an interrupted scan or write. A finished preview is recomputed, because the
+    // household may have changed since it was taken.
     this.job =
-      saved && saved.fingerprint === this.fp
+      saved && saved.fingerprint === this.fp && (saved.phase === 'write' || (saved.phase === 'scan' && saved.scanned > 0))
         ? saved
         : { fingerprint: this.fp, scanned: 0, addIdx: [], skip: 0, conflicts: [], counts: emptyCounts(), written: 0, phase: 'scan' };
     return this.job;

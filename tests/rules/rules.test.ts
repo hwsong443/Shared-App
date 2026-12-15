@@ -74,10 +74,11 @@ const meal = (dateKey: string, slot: string, uid: string, changeId: string, base
 });
 
 async function seed(members: unknown = [A, B]) {
+  // null = no allowlist document at all
   await env.clearFirestore();
   await env.withSecurityRulesDisabled(async (ctx) => {
     const db = ctx.firestore();
-    if (members !== undefined) await setDoc(doc(db, 'private/household'), { members });
+    if (members !== null) await setDoc(doc(db, 'private/household'), { members });
     await setDoc(doc(db, H), { name: 'Test', timeZone: 'Europe/London', schemaVersion: 1 });
     await setDoc(doc(db, `${H}/recipeVersions/v1`), { ...version('v1', 'r1', A), createdAt: Timestamp.now() });
     await setDoc(doc(db, `${H}/recipes/r1`), { ...head('r1', 'v1', A, 'c1', null), createdAt: Timestamp.now(), updatedAt: Timestamp.now() });
@@ -115,7 +116,7 @@ describe('membership', () => {
 
 describe('invalid allowlist denies everything', () => {
   for (const [name, members] of [
-    ['missing', undefined],
+    ['missing', null],
     ['one member', [A]],
     ['three members', [A, B, C]],
     ['duplicate', [A, A]],

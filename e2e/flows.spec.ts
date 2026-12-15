@@ -92,7 +92,11 @@ test.describe('two phones', () => {
       await goTab(p, 'Shop');
       await expect(p.getByTestId('shop-row')).toHaveCount(6);
       await expect(row(p, 'Burrata').getByRole('checkbox')).toBeChecked();
-      await expect(row(p, 'Rigatoni').getByRole('checkbox')).toBeChecked();
+      // Alex bought 200 g for 2 servings; Sam's offline change to 3 servings raised the need to 300 g,
+      // so the row correctly becomes incomplete with the shortfall shown.
+      await expect(row(p, 'Rigatoni')).toContainText('300 g');
+      await expect(row(p, 'Rigatoni')).toContainText('100 g remaining');
+      await expect(row(p, 'Rigatoni').getByRole('checkbox')).not.toBeChecked();
     }
     await goTab(a.page, 'Plan');
     await expect(a.page.getByTestId('meal-dinner')).toContainText('3 servings');
@@ -105,6 +109,7 @@ test.describe('two phones', () => {
     const a = await signedInContext(browser, ALEX);
     const b = await signedInContext(browser, SAM);
     await goTab(b.page, 'Plan');
+    await expect(b.page.getByTestId('meal-dinner')).toContainText('Pesto rigatoni');
     await waitSynced(b.page);
     await b.context.setOffline(true);
     // Sam (offline) removes dinner…
@@ -163,6 +168,7 @@ test.describe('two phones', () => {
     await reseed('a');
     const b = await signedInContext(browser, SAM);
     await goTab(b.page, 'Shop');
+    await expect(b.page.getByTestId('shop-row')).toHaveCount(6);
     await waitSynced(b.page);
     // Owner replaces Sam in the allowlist (emulator-only owner write).
     await commit(env.fsHost, env.projectId, [{ path: 'private/household', data: { members: [ALEX.uid, OUTSIDER.uid] } }]);
@@ -187,7 +193,7 @@ test.describe('recipes', () => {
     await page.getByLabel('Ingredient 1 quantity').fill('3');
     await page.getByLabel('Ingredient 1 unit').selectOption('whole');
     await page.getByRole('tab', { name: /Method/ }).click();
-    await page.getByLabel('Step 1').fill('Whisk and cook gently.');
+    await page.getByRole('textbox', { name: 'Step 1' }).fill('Whisk and cook gently.');
     await page.getByTestId('save-recipe').click();
     await expect(page.getByTestId('recipe-detail')).toContainText('Herb omelette');
     await expect(page.getByTestId('recipe-detail')).toContainText('3 whole');
@@ -304,7 +310,7 @@ test.describe('recovery', () => {
     const { page, context } = await signedInContext(browser, ALEX);
     await goTab(page, 'Shop');
     await page.getByTestId('add-item').click();
-    await page.getByLabel('Item').fill('Washing-up liquid');
+    await page.getByRole('textbox', { name: 'Item', exact: true }).fill('Washing-up liquid');
     await page.getByRole('button', { name: 'Add item' }).last().click();
     await expect(page.getByTestId('bought-count')).toHaveText('2 of 7 bought');
     await page.getByRole('button', { name: 'Edit Washing-up liquid' }).click();
@@ -340,7 +346,7 @@ test.describe('recovery', () => {
     await expect(page.getByTestId('import-preview')).toContainText('0 to add');
 
     // Restore into a household that has the library but no plans or shopping state.
-    await reseed('none');
+    await reseed('none', { keepAuth: true });
     await page.reload();
     await page.getByTestId('import-file').setInputFiles(path!);
     await expect(page.getByTestId('import-preview')).toContainText('already present');
@@ -355,20 +361,34 @@ test.describe('recovery', () => {
 
   test('an update is offered but never applied over a dirty draft', async ({ browser }) => {
     await reseed('a');
-    const { page, context } = await signedInContext(browser, ALEX);
-    await page.waitForFunction(() => navigator.serviceWorker?.controller != null, null, { timeout: 20_000 }).catch(() => undefined);
-    // Serve a byte-different service worker so the browser finds a new version.
-    await context.route('**/sw.js', async (route) => {
-      const res = await route.fetch();
-      await route.fulfill({ response: res, body: `${await res.text()}\n// test-update ${Date.now()}` });
-    });
-    await page.goto('/recipes/rcp-lemon-orzo/edit');
-    await page.getByLabel('Recipe name').fill('Lemon orzo (draft)');
-    await page.evaluate(async () => (await navigator.serviceWorker.getRegistration())?.update());
-    await expect(page.getByTestId('update-banner')).toBeVisible({ timeout: 20_000 });
-    await page.getByTestId('update-banner').getByRole('button', { name: 'Update' }).click();
-    await expect(page.getByTestId('update-banner')).toContainText('Save or cancel your recipe edit first');
-    await expect(page.getByLabel('Recipe name')).toHaveValue('Lemon orzo (draft)');
-    await context.close();
+    const fs = await import('node:fs');
+    const { serveDir } = await import('./static-server');
+    const server = await serveDir('dist-test', 4176);
+    const swPath = 'dist-test/sw.js';
+    const original = fs.readFileSync(swPath, 'utf8');
+    try {
+      const context = await browser.newContext({ viewport: { width: 402, height: 874 }, baseURL: 'http://127.0.0.1:4176' });
+      const page = await context.newPage();
+      await signIn(page, ALEX);
+      await expect(page.getByTestId('today')).toBeVisible();
+      await page.waitForFunction(async () => !!(await navigator.serviceWorker?.getRegistration())?.active, null, { timeout: 20_000 });
+      await goTab(page, 'Recipes');
+      await page.getByTestId('recipe-row').filter({ hasText: 'Lemon orzo' }).getByRole('link').click();
+      await page.getByRole('button', { name: 'Edit recipe' }).click();
+      await page.getByLabel('Recipe name').fill('Lemon orzo (draft)');
+      // Publish a "new build": a byte-different service worker, then let the app find it.
+      fs.writeFileSync(swPath, `${original}\n// test-update ${Date.now()}\n`);
+      // Returning to the foreground triggers the app's own update check.
+      await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+      await expect(page.getByTestId('update-banner')).toBeVisible({ timeout: 20_000 });
+      await page.getByTestId('update-banner').getByRole('button', { name: 'Update' }).click();
+      await expect(page.getByTestId('update-banner')).toContainText('Save or cancel your recipe edit first');
+      await expect(page.getByLabel('Recipe name')).toHaveValue('Lemon orzo (draft)');
+      await context.close();
+    } finally {
+      fs.writeFileSync(swPath, original);
+      server.close();
+    }
   });
+
 });

@@ -49,6 +49,7 @@ export default defineConfig(({ mode }) => {
     },
     server: { host: '127.0.0.1', port: 5173, strictPort: true },
     preview: { host: '127.0.0.1', port: 4173, strictPort: true },
-    build: { sourcemap: false, target: 'es2022' },
+    // Firebase + React are ~1 MB minified; precached by the service worker once per release.
+    build: { sourcemap: false, target: 'es2022', chunkSizeWarningLimit: 1200 },
   };
 });

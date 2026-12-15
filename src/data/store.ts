@@ -153,6 +153,7 @@ export class HouseholdStore {
         (e) => this.onListenError('household', e),
       ),
     );
+    this.expect('household', 'recipes', 'favourites');
     this.startDelta('recipes', paths.recipes(this.db), 'recipesCursor', (id, d) => {
       const h = toHead(id, d);
       if (h) {
@@ -166,6 +167,7 @@ export class HouseholdStore {
     this.globalUnsubs.push(
       onSnapshot(
         paths.usage(this.db),
+        { includeMetadataChanges: true },
         (s) => {
           this.track('usage', s.metadata.fromCache, false, 1);
           this.usage = s.exists() ? validateUsageSummary({ ...s.data(), checkedAtMs: (s.data().checkedAt as Timestamp | undefined)?.toMillis?.() ?? s.data().checkedAtMs }) : null;
@@ -255,9 +257,15 @@ export class HouseholdStore {
   }
 
   // ---------- bounded range listeners ----------
+  /** Registers a listener as "not yet heard from the server" so status can't claim Synced early. */
+  private expect(...keys: string[]) {
+    for (const k of keys) if (!this.meta.has(k)) this.meta.set(k, { fromCache: true, pending: false, error: null, serverSeen: false });
+  }
+
   private acquire(key: string, start: () => Unsubscribe[]): () => void {
     let r = this.ranges.get(key);
     if (!r) {
+      this.expect(key, ...(key.startsWith('day:') ? [`${key}:x`] : []));
       r = { refs: 0, unsubs: [], disposeTimer: null, serverSeen: false };
       this.ranges.set(key, r);
       r.unsubs = start();
@@ -602,6 +610,7 @@ export class HouseholdStore {
         : { state: 'offline', pending: 0, detail: 'Showing saved data.' };
     }
     if (pending || metaPending) return { state: 'syncing', pending, detail: 'Sending changes…' };
+    if ([...this.meta.values()].some((m) => !m.serverSeen && !m.error)) return { state: 'syncing', pending, detail: 'Loading the latest changes…' };
     return { state: 'synced', pending: 0, detail: 'Up to date.' };
   }
 

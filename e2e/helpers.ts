@@ -12,8 +12,8 @@ export const [ALEX, SAM] = DEMO_USERS;
 export { OUTSIDER, FIXTURE_DATE };
 
 /** Fresh, deterministic data for each test. */
-export async function reseed(fixture: 'a' | 'b' | 'none' = 'a') {
-  await seed({ ...env, fixture, reset: true, dates: [FIXTURE_DATE] });
+export async function reseed(fixture: 'a' | 'b' | 'none' = 'a', opts: { keepAuth?: boolean } = {}) {
+  await seed({ ...env, fixture, reset: true, resetAuth: !opts.keepAuth, dates: [FIXTURE_DATE] });
 }
 
 /** Freezes wall-clock time at noon on Tuesday 15 December 2026 (Europe/London), leaving timers real. */

@@ -23,7 +23,8 @@ async function boot() {
   }
   setStoragePrefix(config.storagePrefix);
   document.title = config.appName;
-  if (config.emulator) {
+  // Offline launches are legitimate (cached app + data), so only probe when the browser is online.
+  if (config.emulator && navigator.onLine) {
     // Demo mode must never fall back to production: if the emulators are down, say so.
     const problem = await checkEmulators(config);
     if (problem) {

@@ -76,7 +76,7 @@ test('capture all screens at every size', async ({ browser }, info) => {
       await snap(page, dir, size.name, '6-editor-method');
       await page.getByRole('button', { name: 'Cancel' }).click();
       // Plan with an empty dinner (Fixture B state) and the picker.
-      await reseed('b');
+      await reseed('b', { keepAuth: true });
       await page.goto('/plan');
       await expect(page.getByTestId('plan')).toBeVisible();
       await expect(page.getByTestId('meal-dinner')).toContainText('Choose recipe');
@@ -101,7 +101,7 @@ test('live resizing keeps a dirty editor, tab and date', async ({ browser }) => 
   await page.goto('/recipes/rcp-lemon-orzo/edit');
   await page.getByLabel('Recipe name').fill('Lemon orzo, resized');
   await page.getByRole('tab', { name: /Method/ }).click();
-  await page.getByLabel('Step 3').fill('Finish with lemon juice, feta and pepper.');
+  await page.getByRole('textbox', { name: 'Step 3' }).fill('Finish with lemon juice, feta and pepper.');
   for (const vp of [
     { width: 951, height: 585 },
     { width: 594, height: 368 },
@@ -111,7 +111,7 @@ test('live resizing keeps a dirty editor, tab and date', async ({ browser }) => 
   ]) {
     await page.setViewportSize(vp);
     await expect(page.getByLabel('Recipe name').or(page.getByText('Lemon orzo, resized')).first()).toBeVisible();
-    await expect(page.getByLabel('Step 3')).toHaveValue('Finish with lemon juice, feta and pepper.');
+    await expect(page.getByRole('textbox', { name: 'Step 3' })).toHaveValue('Finish with lemon juice, feta and pepper.');
   }
   await expect(page.getByLabel('Recipe name')).toHaveValue('Lemon orzo, resized');
   // Selected date survives too.

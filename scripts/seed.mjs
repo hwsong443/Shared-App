@@ -67,14 +67,14 @@ export function householdDocs(members = DEMO_USERS.map((u) => u.uid), timeZone =
 }
 
 /**
- * @param {{ authHost: string, fsHost: string, projectId: string, fixture?: 'a'|'b'|'none', dates?: string[], reset?: boolean, ifEmpty?: boolean, outsider?: boolean }} o
+ * @param {{ authHost: string, fsHost: string, projectId: string, fixture?: 'a'|'b'|'none', dates?: string[], reset?: boolean, ifEmpty?: boolean, outsider?: boolean, resetAuth?: boolean }} o
  */
 export async function seed(o) {
   assertDemoTarget(o.projectId, o.authHost, o.fsHost);
   if (o.ifEmpty && (await getDocRaw(o.fsHost, o.projectId, 'private/household'))) return { seeded: false };
   if (o.reset) {
     await clearFirestore(o.fsHost, o.projectId);
-    await clearAuth(o.authHost, o.projectId);
+    if (o.resetAuth !== false) await clearAuth(o.authHost, o.projectId);
   }
   for (const u of DEMO_USERS) await createUser(o.authHost, o.projectId, u);
   if (o.outsider !== false) await createUser(o.authHost, o.projectId, OUTSIDER);

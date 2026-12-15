@@ -2277,6 +2277,10 @@ select {
 [data-layout='tablet'] .meal-card {
   min-height: 200px;
 }
+[data-layout='tablet'] .meal-card-body,
+[data-layout='landscape'] .meal-card-body {
+  max-width: 88%;
+}
 [data-layout='tablet'] .meal-title {
   font-size: 1.75rem;
 }
