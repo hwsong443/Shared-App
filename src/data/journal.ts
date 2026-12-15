@@ -33,6 +33,8 @@ export interface JournalEntry {
   /** Recipe recovery data (the full draft) or a meal's desired state. */
   recovery?: Record<string, unknown>;
   error?: string;
+  /** True once the SDK has stored the write in its local (offline) queue. */
+  local?: boolean;
 }
 
 export const SESSION_ID = Math.random().toString(36).slice(2);
@@ -56,7 +58,15 @@ export class Journal {
 
   /** Entries from earlier app sessions whose outcome is unknown. */
   stale(): JournalEntry[] {
-    return this.entries.filter((e) => e.status === 'pending' && e.session !== SESSION_ID);
+    return this.entries.filter((e) => e.status === 'pending' && e.session !== SESSION_ID && e.local === true);
+  }
+
+  /**
+   * Entries from earlier sessions that never reached the SDK's local queue (the app was
+   * closed or reloaded within milliseconds of the change). They must be applied again.
+   */
+  unqueued(): JournalEntry[] {
+    return this.entries.filter((e) => e.status === 'pending' && e.session !== SESSION_ID && e.local !== true);
   }
 
   add(e: JournalEntry): boolean {

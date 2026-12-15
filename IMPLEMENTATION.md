@@ -29,11 +29,12 @@ Short, durable progress record. On resuming: read this, check `git status`/`git 
 ## Verification (run in the build sandbox, 15 Dec 2026)
 - `npm run check`: lint, strict types, 56 unit tests — pass.
 - Rules on the real Firestore emulator: 25/25 pass.
-- Playwright on real emulators, Chromium: 22/22 pass (19 flows incl. two-context live sync,
+- Playwright on real emulators, Chromium: 23/23 pass (19 flows incl. two-context live sync,
   offline reload + reconnect convergence, stale slot conflict, stale recipe → save as copy,
   lost access, privacy/sign-out, backup round trip, SW update gating; 3 layout tests incl.
   13 viewport sizes with overflow checks, 44 px targets, live resize with dirty editor).
-- WebKit: configured but NOT run in the sandbox (browser download blocked) — run on the Mac.
+- WebKit: 22/22 passed on the owner’s Mac (15 Dec). Chromium there exposed a reload-within-milliseconds
+  data-loss race, fixed by replaying journal entries that never reached the SDK queue (new test).
 - Scale: see `.local/scale-report.json` after `npm run test:scale`.
 
 ## Open items

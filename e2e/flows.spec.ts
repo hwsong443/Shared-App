@@ -104,6 +104,28 @@ test.describe('two phones', () => {
     await b.context.close();
   });
 
+  test('a change made in the instant before the app closes is not lost', async ({ browser }) => {
+    await reseed('a');
+    const a = await signedInContext(browser, ALEX);
+    const b = await signedInContext(browser, SAM);
+    await goTab(b.page, 'Shop');
+    await expect(b.page.getByTestId('shop-row')).toHaveCount(6);
+    await waitSynced(b.page);
+    // Tick and reload in the same task: the SDK has no time to persist the write itself.
+    await b.page.evaluate(() => {
+      const row = [...document.querySelectorAll('[data-testid="shop-row"]')].find((r) => r.textContent?.includes('Pesto'));
+      row?.querySelector<HTMLInputElement>('input[type="checkbox"]')?.click();
+      location.reload();
+    });
+    await expect(row(b.page, 'Pesto').getByRole('checkbox')).toBeChecked({ timeout: 20_000 });
+    await waitSynced(b.page);
+    await goTab(a.page, 'Shop');
+    await expect(row(a.page, 'Pesto').getByRole('checkbox')).toBeChecked();
+    await expect(b.page.getByTestId('sync-badge').first()).toHaveAttribute('data-state', 'synced');
+    await a.context.close();
+    await b.context.close();
+  });
+
   test('a stale offline slot edit is rejected and offered for review', async ({ browser }) => {
     await reseed('a');
     const a = await signedInContext(browser, ALEX);

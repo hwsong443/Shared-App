@@ -181,6 +181,7 @@ export class HouseholdStore {
         },
       ),
     );
+    this.replayUnqueued();
     void this.reconcileStale();
   }
 
@@ -482,8 +483,28 @@ export class HouseholdStore {
       },
       (err: FirestoreError) => void this.onWriteError(id, err),
     );
+    // The SDK's queue is sequential: once this cache read resolves, the write above is durably in
+    // the local offline store and will survive a reload. Until then the journal keeps the only copy.
+    const first = entry.ops[0];
+    if (first) {
+      getDocFromCache(doc(this.db, first.path))
+        .catch(() => null)
+        .then(() => {
+          if (this.journal.get(id)) this.journal.update(id, { local: true });
+        });
+    }
     this.bump();
     return id;
+  }
+
+  /** Re-applies changes that were recorded but never reached the SDK's local queue. */
+  private replayUnqueued(): void {
+    for (const e of this.journal.unqueued()) {
+      this.journal.remove(e.id);
+      // Same ops, including the original baseChangeId, so the rules still reject it if the
+      // other phone changed the record meanwhile — nothing newer is ever overwritten.
+      this.commit({ kind: e.kind, label: e.label, ops: e.ops, target: e.target, recovery: e.recovery });
+    }
   }
 
   /** Optimistic overlay for heads so the library reflects local writes even before snapshots. */
@@ -503,6 +524,12 @@ export class HouseholdStore {
       return;
     }
     if (err.code === 'permission-denied') {
+      if (await this.alreadyApplied(entry)) {
+        // A replayed change that had in fact already reached the server: nothing to do.
+        this.journal.remove(id);
+        this.bump();
+        return;
+      }
       const outcome = await this.classifyRejection(entry);
       this.journal.update(id, outcome);
       this.bump();
@@ -510,6 +537,24 @@ export class HouseholdStore {
     }
     this.journal.update(id, { status: 'failed', error: err.message || err.code });
     this.bump();
+  }
+
+  /** True when every document in the entry already holds exactly the values it wanted to write. */
+  private async alreadyApplied(entry: JournalEntry): Promise<boolean> {
+    try {
+      for (const op of entry.ops) {
+        const snap = await getDocFromServer(doc(this.db, op.path));
+        if (!snap.exists()) return false;
+        const cur = snap.data();
+        for (const [k, v] of Object.entries(op.data)) {
+          if (op.stamp.includes(k) || k === 'baseChangeId' || k === 'updatedBy') continue;
+          if (JSON.stringify(cur[k] ?? null) !== JSON.stringify(v ?? null)) return false;
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** Distinguishes a stale-edit conflict from lost access or an invalid write. */
