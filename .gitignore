@@ -1,0 +1,39 @@
+# Dependencies and builds
+node_modules/
+dist/
+dist-demo/
+dist-test/
+*.tsbuildinfo
+
+# Local-only data, evidence and private inputs (never commit)
+.local/
+test-results/
+playwright-report/
+screenshots/
+evidence/
+reference/
+UI/
+Master-Prompt.txt
+backups/
+*.backup.json
+meal-planner-backup-*.json
+
+# Firebase
+.firebase/
+firebase-debug.log*
+firestore-debug.log*
+ui-debug.log*
+.firebaserc.local
+
+# Environment files with real values
+.env
+.env.*
+!.env.example
+!.env.demo
+!.env.test
+
+# OS / editor
+.DS_Store
+.vscode/*
+!.vscode/extensions.json
+.idea/

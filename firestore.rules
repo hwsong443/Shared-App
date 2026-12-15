@@ -1,0 +1,211 @@
+rules_version = '2';
+
+// Default-deny rules for a single private two-person household.
+//
+// Authorisation comes ONLY from the owner-provisioned document
+//   /private/household  { members: [uidA, uidB] }
+// which no client can read or write. Rules never trust email addresses,
+// client-editable custom claims or user-created membership records.
+// A missing or malformed allowlist denies everything.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- helpers ----------
+    function allowlist() {
+      return get(/databases/$(database)/documents/private/household).data.members;
+    }
+
+    function isMember() {
+      let m = allowlist();
+      return request.auth != null
+        && m is list
+        && m.size() == 2
+        && m[0] is string && m[1] is string
+        && m[0].size() > 0 && m[1].size() > 0
+        && m[0] != m[1]
+        && request.auth.uid in m;
+    }
+
+    function isId(v) {
+      return v is string && v.matches('^[A-Za-z0-9_-]{1,64}$');
+    }
+    function isDateKey(v) {
+      return v is string && v.matches('^20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$');
+    }
+    function isText(v, min, max) {
+      return v is string && v.size() >= min && v.size() <= max;
+    }
+    function isIntIn(v, min, max) {
+      return v is int && v >= min && v <= max;
+    }
+    function isQty(v) {
+      return v is string && v.size() <= 24 && v.matches('^([0-9]*[.,]?[0-9]+|[0-9]+/[0-9]+|[0-9]+ [0-9]+/[0-9]+)$');
+    }
+    function isCanonical(v, signed) {
+      return v == null || (v is string && v.size() <= 64
+        && v.matches(signed ? '^-?[0-9]{1,30}(/[0-9]{1,30})?$' : '^[0-9]{1,30}(/[0-9]{1,30})?$'));
+    }
+    function stamped(d) {
+      return d.updatedBy == request.auth.uid && d.updatedAt == request.time;
+    }
+    function unchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+    // Optimistic concurrency: every write names the change it was based on.
+    // Offline writes replayed later are rejected if the other phone changed the record meanwhile.
+    function freshCreate(d) {
+      return d.baseChangeId == null && isId(d.changeId);
+    }
+    function freshUpdate(d) {
+      return d.baseChangeId == resource.data.changeId
+        && isId(d.changeId)
+        && d.changeId != resource.data.changeId;
+    }
+
+    // ---------- owner-only configuration ----------
+    match /private/{doc=**} {
+      allow read, write: if false;
+    }
+
+    match /households/{hid} {
+      // Household metadata: initial access check + shared time zone.
+      allow read: if hid == 'shared' && isMember();
+      allow update: if hid == 'shared' && isMember()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['timeZone', 'updatedBy', 'updatedAt'])
+        && isText(request.resource.data.timeZone, 3, 64)
+        && stamped(request.resource.data);
+      allow create, delete: if false;
+
+      // Recipe library head: current-version pointer + compact list/search fields.
+      match /recipes/{rid} {
+        function validHead(d) {
+          return d.keys().hasOnly(['id', 'name', 'nameKey', 'search', 'minutes', 'servings', 'ingredientCount',
+                                   'currentVersionId', 'changeId', 'baseChangeId', 'deleted', 'deletedAt',
+                                   'createdAt', 'updatedBy', 'updatedAt', 'schemaVersion'])
+            && d.id == rid
+            && isText(d.name, 1, 200) && isText(d.nameKey, 1, 200) && isText(d.search, 0, 1500)
+            && isIntIn(d.minutes, 1, 10080) && isIntIn(d.servings, 1, 100) && isIntIn(d.ingredientCount, 1, 100)
+            && isId(d.currentVersionId)
+            && d.deleted is bool
+            && ((d.deleted == true && d.deletedAt is timestamp) || (d.deleted == false && d.deletedAt == null))
+            && d.schemaVersion == 1
+            && stamped(d)
+            // The pointed-to version must exist (in the same batch or already) and belong to this recipe.
+            && existsAfter(/databases/$(database)/documents/households/shared/recipeVersions/$(d.currentVersionId))
+            && getAfter(/databases/$(database)/documents/households/shared/recipeVersions/$(d.currentVersionId)).data.recipeId == rid;
+        }
+        allow read: if hid == 'shared' && isMember();
+        allow create: if hid == 'shared' && isMember()
+          && validHead(request.resource.data)
+          && freshCreate(request.resource.data)
+          && request.resource.data.createdAt == request.time;
+        allow update: if hid == 'shared' && isMember()
+          && validHead(request.resource.data)
+          && freshUpdate(request.resource.data)
+          && unchanged(['id', 'createdAt']);
+        allow delete: if false; // soft delete only (Recently Deleted)
+      }
+
+      // Immutable saved recipe content. Stored once, referenced by meals.
+      match /recipeVersions/{vid} {
+        allow read: if hid == 'shared' && isMember();
+        allow create: if hid == 'shared' && isMember()
+          && request.resource.data.keys().hasOnly(['id', 'recipeId', 'name', 'servings', 'minutes', 'ingredients',
+                                                   'steps', 'createdBy', 'createdAt', 'schemaVersion'])
+          && request.resource.data.id == vid
+          && isId(request.resource.data.recipeId)
+          && isText(request.resource.data.name, 1, 200)
+          && isIntIn(request.resource.data.servings, 1, 100)
+          && isIntIn(request.resource.data.minutes, 1, 10080)
+          && request.resource.data.ingredients is list
+          && request.resource.data.ingredients.size() >= 1 && request.resource.data.ingredients.size() <= 100
+          && request.resource.data.steps is list
+          && request.resource.data.steps.size() >= 1 && request.resource.data.steps.size() <= 60
+          && request.resource.data.createdBy == request.auth.uid
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.schemaVersion == 1;
+        allow update, delete: if false; // versions are immutable
+      }
+
+      // Shared favourite heart, independent of recipe text edits.
+      match /favourites/{rid} {
+        allow read: if hid == 'shared' && isMember();
+        allow create, update: if hid == 'shared' && isMember()
+          && request.resource.data.keys().hasOnly(['recipeId', 'favourite', 'updatedBy', 'updatedAt'])
+          && request.resource.data.recipeId == rid && isId(rid)
+          && request.resource.data.favourite is bool
+          && stamped(request.resource.data);
+        allow delete: if false;
+      }
+
+      // One deterministic document per date and slot. Cleared slots stay as tombstones.
+      match /meals/{mid} {
+        function validMeal(d) {
+          return d.keys().hasOnly(['id', 'dateKey', 'slot', 'recipeId', 'versionId', 'servings',
+                                   'changeId', 'baseChangeId', 'updatedBy', 'updatedAt', 'schemaVersion'])
+            && d.id == mid
+            && isDateKey(d.dateKey)
+            && d.slot in ['lunch', 'dinner']
+            && mid == d.dateKey + '_' + d.slot
+            && d.schemaVersion == 1
+            && stamped(d)
+            && ((d.recipeId == null && d.versionId == null && d.servings == null)
+                || (isId(d.recipeId) && isId(d.versionId) && isIntIn(d.servings, 1, 100)
+                    && getAfter(/databases/$(database)/documents/households/shared/recipeVersions/$(d.versionId)).data.recipeId == d.recipeId));
+        }
+        allow read: if hid == 'shared' && isMember();
+        allow create: if hid == 'shared' && isMember() && validMeal(request.resource.data) && freshCreate(request.resource.data);
+        allow update: if hid == 'shared' && isMember() && validMeal(request.resource.data) && freshUpdate(request.resource.data)
+          && unchanged(['id', 'dateKey', 'slot']);
+        allow delete: if false;
+      }
+
+      // Sparse per-day state for generated shopping rows: purchases, adjustments, exclusions.
+      match /shopItems/{iid} {
+        function validItem(d) {
+          return d.keys().hasOnly(['id', 'dateKey', 'key', 'purchased', 'checked', 'adjust', 'excluded', 'updatedBy', 'updatedAt'])
+            && d.id == iid
+            && isDateKey(d.dateKey)
+            && iid.matches('^' + d.dateKey + '~.{1,700}$')
+            && isText(d.key, 3, 260)
+            && isCanonical(d.purchased, false)
+            && isCanonical(d.adjust, true)
+            && d.checked is bool && d.excluded is bool
+            && stamped(d);
+        }
+        allow read: if hid == 'shared' && isMember();
+        allow create: if hid == 'shared' && isMember() && validItem(request.resource.data);
+        allow update: if hid == 'shared' && isMember() && validItem(request.resource.data) && unchanged(['id', 'dateKey', 'key']);
+        allow delete: if false;
+      }
+
+      // Manually added shopping rows with their own purchase state.
+      match /shopExtras/{eid} {
+        function validExtra(d) {
+          return d.keys().hasOnly(['id', 'dateKey', 'name', 'qty', 'unit', 'text', 'purchased', 'deleted',
+                                   'createdAt', 'createdBy', 'updatedBy', 'updatedAt'])
+            && d.id == eid && isId(eid)
+            && isDateKey(d.dateKey)
+            && isText(d.name, 1, 200)
+            && (d.qty == null || isQty(d.qty))
+            && isText(d.unit, 0, 20)
+            && (d.text == null || isText(d.text, 0, 60))
+            && d.purchased is bool && d.deleted is bool
+            && stamped(d);
+        }
+        allow read: if hid == 'shared' && isMember();
+        allow create: if hid == 'shared' && isMember() && validExtra(request.resource.data)
+          && request.resource.data.createdAt == request.time && request.resource.data.createdBy == request.auth.uid;
+        allow update: if hid == 'shared' && isMember() && validExtra(request.resource.data)
+          && unchanged(['id', 'dateKey', 'createdAt', 'createdBy']);
+        allow delete: if false;
+      }
+
+      // Read-only usage summary published by the trusted reporter (Admin credentials, bypasses rules).
+      match /status/{doc} {
+        allow read: if hid == 'shared' && isMember();
+        allow write: if false;
+      }
+    }
+  }
+}
