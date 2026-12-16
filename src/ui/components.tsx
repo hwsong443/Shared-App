@@ -80,7 +80,9 @@ export function Stepper({ value, onChange, min = 1, max = 100, label, id }: { va
 
 /** Segmented progress; switches to a continuous bar when there are too many rows for segments. */
 export function Progress({ done, total }: { done: number; total: number }) {
-  if (total <= 0) return <div className="progress empty" aria-hidden="true" />;
+  // No items: an invisible placeholder (keeps the two-column header's spacing). Not `.empty`,
+  // which is the padded empty-state block and made the Today shopping card tall.
+  if (total <= 0) return <div className="progress progress-none" aria-hidden="true" />;
   const pct = Math.round((done / total) * 100);
   if (total > 14) {
     return (

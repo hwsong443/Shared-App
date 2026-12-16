@@ -384,7 +384,14 @@ p {
   font-size: clamp(2.5rem, 13vw, 3.5rem);
 }
 .today .page-head {
-  margin-bottom: 10px;
+  margin-bottom: 4px;
+}
+/* A pane stacks its blocks with the page's spacing (split layout adds scrolling and padding). */
+.pane {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+  min-width: 0;
 }
 .page-sub {
   margin-top: 6px;
@@ -685,6 +692,9 @@ p {
   display: flex;
   gap: 6px;
   min-width: 0;
+}
+.shop-preview > .progress-none {
+  display: none;
 }
 .progress span {
   flex: 1;
