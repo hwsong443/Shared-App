@@ -1,0 +1,12 @@
+{
+  "indexes": [],
+  "fieldOverrides": [
+    { "collectionGroup": "recipes", "fieldPath": "search", "indexes": [] },
+    { "collectionGroup": "recipes", "fieldPath": "name", "indexes": [] },
+    { "collectionGroup": "recipeVersions", "fieldPath": "ingredients", "indexes": [] },
+    { "collectionGroup": "recipeVersions", "fieldPath": "steps", "indexes": [] },
+    { "collectionGroup": "recipeVersions", "fieldPath": "name", "indexes": [] },
+    { "collectionGroup": "shopExtras", "fieldPath": "name", "indexes": [] },
+    { "collectionGroup": "shopItems", "fieldPath": "key", "indexes": [] }
+  ]
+}
