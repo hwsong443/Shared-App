@@ -2229,8 +2229,25 @@ select {
   grid-template-columns: minmax(0, 1fr) max(var(--rail-w), var(--sar));
 }
 .nav.rail-right {
-  padding: calc(var(--sat) + 10px) 0 calc(var(--sab) + 24px);
+  /* iOS draws the clock and wifi about 6px left of the strip's centre (measured on both screens),
+     so the rail is nudged the same way; without an inset there is no nudge. */
+  padding: calc(var(--sat) + 10px) min(12px, calc(var(--sar) * 0.15)) calc(var(--sab) + 24px) 0;
   gap: 10px;
+}
+/* As narrow as the clock/wifi column while keeping 44px touch targets. */
+.nav.rail-right ul {
+  padding: 3px;
+}
+.nav.rail-right .nav-item {
+  width: 44px;
+  min-height: 58px;
+  border-radius: 22px;
+  font-size: 0.625rem;
+}
+.nav.rail-right .sync-badge.compact {
+  width: 50px;
+  padding: 8px 2px;
+  font-size: 0.625rem;
 }
 .rail-right .rail-status {
   margin-bottom: 0;
