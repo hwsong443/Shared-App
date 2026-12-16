@@ -30,7 +30,7 @@
   --serif: Georgia, 'Iowan Old Style', 'Palatino Linotype', 'Times New Roman', serif;
   --sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
   --inset: 20px;
-  --gap: 14px;
+  --gap: 16px;
   --radius-card: 24px;
   --radius-row: 16px;
   --radius-input: 12px;
@@ -112,6 +112,11 @@ p {
   border-radius: 8px;
 }
 [tabindex='-1']:focus:not(:focus-visible) {
+  outline: none;
+}
+/* Page headings take focus on navigation so screen readers announce the new page. They are not
+   controls, and iOS Safari treats that programmatic focus as visible, so never draw a ring there. */
+[data-autofocus]:focus {
   outline: none;
 }
 .visually-hidden {
@@ -986,6 +991,11 @@ p {
 }
 
 /* ---------- recipes ---------- */
+.library {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+}
 .search {
   display: flex;
   align-items: center;
@@ -2123,7 +2133,7 @@ select {
 /* Folded Duo portrait: short, broad outer display with a narrow right rail. */
 [data-layout='folded'] {
   --inset: 16px;
-  --gap: 12px;
+  --gap: 16px;
   --rail-w: 68px;
 }
 [data-layout='folded'] .rail-right .nav-item {
@@ -2159,7 +2169,7 @@ select {
   font-size: 0.8125rem;
 }
 [data-layout='folded'] .page {
-  padding-top: calc(var(--sat) + 16px);
+  padding-top: calc(var(--sat) + 24px);
 }
 [data-layout='folded'] .page-title {
   font-size: clamp(1.875rem, 9vw, 2.25rem);
@@ -2212,7 +2222,7 @@ select {
 /* Folded Duo landscape: very short; left rail; two columns where they fit. */
 [data-layout='landscape'] {
   --inset: 18px;
-  --gap: 12px;
+  --gap: 14px;
   --rail-w: 78px;
 }
 [data-layout='landscape'] .page {

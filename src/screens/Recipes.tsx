@@ -51,7 +51,7 @@ function Library({ selectedId, layout }: { selectedId: string | null; layout: La
   const shown = filterHeads(heads, recipeQuery);
   const grid = layout === 'landscape' || layout === 'tablet';
   return (
-    <section aria-labelledby="lib-title" data-testid="library">
+    <section className="library" aria-labelledby="lib-title" data-testid="library">
       <header className="page-head">
         <PageTitle id="lib-title" count={heads.length}>
           Recipes
