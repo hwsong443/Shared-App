@@ -7,6 +7,11 @@ import { checkEmulators, initFirebase } from './firebase/app';
 import { StatusScreen } from './screens/Status';
 import './styles/app.css';
 
+// iOS Safari ignores user-scalable=no, so also cancel its pinch gestures (Safari-only events).
+for (const type of ['gesturestart', 'gesturechange', 'gestureend']) {
+  document.addEventListener(type, (e) => e.preventDefault(), { passive: false });
+}
+
 const root = createRoot(document.getElementById('root')!);
 
 async function boot() {

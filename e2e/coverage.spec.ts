@@ -3,10 +3,11 @@
  * the cache-hydrated result (by identity, not count). Eviction is simulated by deleting entries
  * from the SDK's IndexedDB remote-document cache while offline, then booting a fresh document.
  */
-import { expect, test, type Page } from '@playwright/test';
+import type { Page } from '@playwright/test';
+import { expect, test } from './fixtures';
 import { itemDocId } from '../fixtures/demo-data.mjs';
 import { commit } from '../scripts/emulator-rest.mjs';
-import { A, ALEX, C, D, HD, ensureOfflineReady, env, evictCached, goTab, offlineReload, openPlan, seedMealFixture, serverCell, signedInContext, waitForQueuedWrites, waitSynced } from './helpers';
+import { A, ALEX, C, D, HD, ensureOfflineReady, env, evictCached, goTab, offlineReload, openPlan, seedMealFixture, serverCell, waitForQueuedWrites, waitSynced } from './helpers';
 
 test.describe.configure({ timeout: 150_000 });
 const H = 'households/shared';
@@ -23,9 +24,9 @@ const mealsHydrated = (page: Page, d: string) =>
 const hydrated = (page: Page, d: string) =>
   page.waitForFunction((dd) => (globalThis as unknown as { __mpDebug?: { ranges: Map<string, { hydrated: Set<string> }> } }).__mpDebug?.ranges.get(`day:${dd}`)?.hydrated.size === 2, d, { timeout: 20_000 });
 
-test('a server-confirmed empty day stays definitively empty after a full offline restart; a never-visited day does not', async ({ browser }) => {
+test('a server-confirmed empty day stays definitively empty after a full offline restart; a never-visited day does not', async ({ openPersistent }) => {
   await seedMealFixture();
-  const { page, context } = await signedInContext(browser, ALEX);
+  const { page, context } = await openPersistent(ALEX);
   await openPlan(page, HD);
   await expect(page.getByTestId('meal-lunch')).toContainText('Choose recipe');
   await waitSynced(page);
@@ -38,10 +39,10 @@ test('a server-confirmed empty day stays definitively empty after a full offline
   await context.close();
 });
 
-test('lunch A confirmed; restart offline with lunch evicted and only a new pending dinner: not shown as empty or complete', async ({ browser }) => {
+test('lunch A confirmed; restart offline with lunch evicted and only a new pending dinner: not shown as empty or complete', async ({ openPersistent }) => {
   await seedMealFixture();
   await commit(env.fsHost, env.projectId, [{ path: `${H}/meals/${HD}_lunch`, data: { id: `${HD}_lunch`, dateKey: HD, slot: 'lunch', recipeId: A.recipeId, versionId: A.v1, servings: 2, changeId: 'b2-a', baseChangeId: null, updatedBy: ALEX.uid, schemaVersion: 1 }, serverTime: ['updatedAt'] }]);
-  const { page, context } = await signedInContext(browser, ALEX);
+  const { page, context } = await openPersistent(ALEX);
   // C's current version is loaded online so it can be planned offline.
   await page.goto(`/recipes/${C.recipeId}`);
   await expect(page.getByText(C.name).first()).toBeVisible();
@@ -88,12 +89,12 @@ test('lunch A confirmed; restart offline with lunch evicted and only a new pendi
   await context.close();
 });
 
-test('confirmed shopping state evicted while a different pending state exists: list is not complete', async ({ browser }) => {
+test('confirmed shopping state evicted while a different pending state exists: list is not complete', async ({ openPersistent }) => {
   await seedMealFixture();
   await commit(env.fsHost, env.projectId, [
     { path: `${H}/shopItems/${LIME}`, data: { id: LIME, dateKey: D, key: 'lime|u:whole', purchased: '1', updatedBy: ALEX.uid }, serverTime: ['updatedAt'] },
   ]);
-  const { page, context } = await signedInContext(browser, ALEX);
+  const { page, context } = await openPersistent(ALEX);
   await openPlan(page, D);
   await goTab(page, 'Shop');
   await expect(shopRow(page, 'Lime')).toContainText('1 remaining');
@@ -111,10 +112,10 @@ test('confirmed shopping state evicted while a different pending state exists: l
   await context.close();
 });
 
-test('a confirmed manual extra evicted from the cache: list is not complete', async ({ browser }) => {
+test('a confirmed manual extra evicted from the cache: list is not complete', async ({ openPersistent }) => {
   await seedMealFixture();
   await commit(env.fsHost, env.projectId, [{ path: `${H}/shopExtras/xtra-cov`, data: { id: 'xtra-cov', dateKey: D, name: 'Bread', qty: '1', unit: '', text: null, purchased: false, deleted: false, createdBy: ALEX.uid }, serverTime: ['createdAt', 'updatedAt'] }]);
-  const { page, context } = await signedInContext(browser, ALEX);
+  const { page, context } = await openPersistent(ALEX);
   await openPlan(page, D);
   await goTab(page, 'Shop');
   await expect(shopRow(page, 'Bread')).toBeVisible();
@@ -130,9 +131,9 @@ test('a confirmed manual extra evicted from the cache: list is not complete', as
   await context.close();
 });
 
-test('legacy markers alone never certify a day; a warmed day with a pending edit works after an offline restart and converges', async ({ browser }) => {
+test('legacy markers alone never certify a day; a warmed day with a pending edit works after an offline restart and converges', async ({ openPersistent }) => {
   await seedMealFixture();
-  const { page, context } = await signedInContext(browser, ALEX);
+  const { page, context } = await openPersistent(ALEX);
   await openPlan(page, D);
   await goTab(page, 'Shop');
   await expect(shopRow(page, 'Lime')).toBeVisible();

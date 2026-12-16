@@ -2,7 +2,8 @@
  * F05: concurrent first writes to a shopping row from two independent signed-in phones.
  * Recipe B (Chicken tacos, 4 servings) needs 600 g chicken thighs and 2 limes on D.
  */
-import { expect, test, type Page } from '@playwright/test';
+import type { Page } from '@playwright/test';
+import { expect, test } from './fixtures';
 import { itemDocId } from '../fixtures/demo-data.mjs';
 import { commit } from '../scripts/emulator-rest.mjs';
 import { ALEX, C, D, D1, SAM, ensureOfflineReady, env, goTab, offlineReload, openPlan, seedMealFixture, serverDoc, signedInContext, waitSynced } from './helpers';
@@ -76,14 +77,14 @@ for (const order of ['P1 first', 'P2 first'] as const) {
   }
 }
 
-test('descriptive tick and simultaneous identical ticks never double; offline reload keeps the edit', async ({ browser }) => {
+test('descriptive tick and simultaneous identical ticks never double; offline reload keeps the edit', async ({ browser, openPersistent }) => {
   await seedMealFixture();
   await commit(env.fsHost, env.projectId, [{
     path: `households/shared/meals/${D1}_dinner`,
     data: { id: `${D1}_dinner`, dateKey: D1, slot: 'dinner', recipeId: C.recipeId, versionId: C.v1, servings: 2, changeId: 'seed-c', baseChangeId: null, updatedBy: ALEX.uid, schemaVersion: 1 },
     serverTime: ['updatedAt'],
   }]);
-  const p1 = await signedInContext(browser, ALEX);
+  const p1 = await openPersistent(ALEX);
   const p2 = await signedInContext(browser, SAM);
   for (const p of [p1.page, p2.page]) {
     await openPlan(p, D1);
@@ -114,9 +115,9 @@ test('descriptive tick and simultaneous identical ticks never double; offline re
   await p2.context.close();
 });
 
-test('F11: offline purchase + reopen + reconnect: the accepted write clears, an unconfirmable one is kept for review; P2 never sees P1’s recovery data', async ({ browser }) => {
+test('F11: offline purchase + reopen + reconnect: the accepted write clears, an unconfirmable one is kept for review; P2 never sees P1’s recovery data', async ({ openPersistent }) => {
   await seedMealFixture();
-  const p1 = await signedInContext(browser, ALEX);
+  const p1 = await openPersistent(ALEX);
   await openPlan(p1.page, D);
   await goTab(p1.page, 'Shop');
   await expect(row(p1.page, 'Lime')).toBeVisible();
@@ -157,9 +158,9 @@ test('F11: offline purchase + reopen + reconnect: the accepted write clears, an 
   await p1.context.close();
 });
 
-test('F11: successful offline edits (including one overwriting another) raise no review prompt after reopen and reconnect', async ({ browser }) => {
+test('F11: successful offline edits (including one overwriting another) raise no review prompt after reopen and reconnect', async ({ openPersistent }) => {
   await seedMealFixture();
-  const p1 = await signedInContext(browser, ALEX);
+  const p1 = await openPersistent(ALEX);
   await openPlan(p1.page, D);
   await goTab(p1.page, 'Shop');
   await waitSynced(p1.page);

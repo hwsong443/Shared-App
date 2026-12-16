@@ -3,7 +3,8 @@
  * (P1 = Alex, P2 = Sam; separate contexts and caches). A, B, C are meals, not users.
  * Synchronises on observable conditions; asserts server documents, both displays and reload.
  */
-import { expect, test, type Page } from '@playwright/test';
+import type { Page } from '@playwright/test';
+import { expect, test } from './fixtures';
 import {
   A, ALEX, B, C, D, D1, HD, SAM, chooseRecipe, ensureOfflineReady, env, goTab, offlineReload, openPlan, seedMealFixture, serverCell, serverDoc, signedInContext, startMove, waitSynced,
 } from './helpers';
@@ -179,9 +180,9 @@ test.describe('F02 stale Undo is refused, never overwriting a newer edit', () =>
 });
 
 test.describe('F02/F04 offline: rejection after reload, reconciliation and review', () => {
-  test('offline move to a slot P2 then fills is rejected whole; review explains; nothing duplicated', async ({ browser }) => {
+  test('offline move to a slot P2 then fills is rejected whole; review explains; nothing duplicated', async ({ browser, openPersistent }) => {
     await seedMealFixture();
-    const p1 = await signedInContext(browser, ALEX);
+    const p1 = await openPersistent(ALEX);
     const p2 = await signedInContext(browser, SAM);
     await openPlan(p1.page, D);
     await expect(cell(p1.page, 'lunch')).toContainText(A.name);
@@ -210,9 +211,9 @@ test.describe('F02/F04 offline: rejection after reload, reconciliation and revie
     await p2.context.close();
   });
 
-  test('offline Undo of a removal is rejected after reload when P2 refilled the slot', async ({ browser }) => {
+  test('offline Undo of a removal is rejected after reload when P2 refilled the slot', async ({ browser, openPersistent }) => {
     await seedMealFixture();
-    const p1 = await signedInContext(browser, ALEX);
+    const p1 = await openPersistent(ALEX);
     const p2 = await signedInContext(browser, SAM);
     await openPlan(p1.page, D);
     await cell(p1.page, 'lunch').getByRole('button', { name: /options/ }).click();

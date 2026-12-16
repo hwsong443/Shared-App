@@ -4,12 +4,12 @@
  * harness must obtain a controlled document while online; then an offline reload boots a fresh,
  * worker-served document. Deterministic in every engine: no timing assumptions.
  */
-import { expect, test } from '@playwright/test';
-import { ALEX, ensureOfflineReady, offlineReload, reseed, signedInContext, waitForOfflineShell, waitSynced } from './helpers';
+import { expect, test } from './fixtures';
+import { ALEX, ensureOfflineReady, offlineReload, reseed, waitForOfflineShell, waitSynced } from './helpers';
 
-test('an uncontrolled first document is made controlled online, then restarts offline from the worker', async ({ browser }) => {
+test('an uncontrolled first document is made controlled online, then restarts offline from the worker', async ({ openPersistent }) => {
   await reseed('a');
-  const { page, context } = await signedInContext(browser, ALEX);
+  const { page, context } = await openPersistent(ALEX);
   await waitSynced(page);
   await waitForOfflineShell(page);
   // The page that registered the worker is not controlled by it.

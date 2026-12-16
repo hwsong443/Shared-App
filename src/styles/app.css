@@ -59,6 +59,11 @@ html {
   text-size-adjust: 100%;
   background: var(--canvas);
 }
+/* No page zoom: the app is laid out for the screen it is on (double-tap zoom off here,
+   pinch zoom off in index.html and main.tsx). Text inputs stay at 16px so iOS never zooms on focus. */
+html {
+  touch-action: manipulation;
+}
 body {
   margin: 0;
   background: var(--canvas);
@@ -2179,6 +2184,24 @@ select {
 }
 [data-layout='folded'] .rail-right ul {
   margin-bottom: 0;
+}
+/* On the phone the system strip (camera, clock, wifi) runs down the right edge as the right
+   safe-area inset. The rail lives in that strip instead of beside it: centred on the same line
+   as the clock and wifi, grouped at the bottom below them, with the bottom gap matching the
+   camera's gap at the top. Without an inset (browsers, tests) the column is the plain rail. */
+.app[data-layout='folded'].nav-rail-right {
+  grid-template-columns: minmax(0, 1fr) max(var(--rail-w), var(--sar));
+}
+[data-layout='folded'] .nav.rail-right {
+  padding: calc(var(--sat) + 10px) 0 calc(var(--sab) + 24px);
+  gap: 10px;
+}
+[data-layout='folded'] .rail-right .rail-status {
+  margin-bottom: 0;
+}
+.app[data-layout='folded'].nav-rail-right .toast-region {
+  left: calc(50% - max(var(--rail-w), var(--sar)) / 2);
+  width: min(520px, calc(100vw - max(var(--rail-w), var(--sar)) - var(--sal) - 24px));
 }
 [data-layout='folded'] .ing-head,
 [data-layout='folded'] .ing-row {

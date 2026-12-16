@@ -1,4 +1,5 @@
-import { expect, test, type Page } from '@playwright/test';
+import type { Page } from '@playwright/test';
+import { expect, test } from './fixtures';
 import { ALEX, OUTSIDER, SAM, ensureOfflineReady, env, goTab, offlineReload, reseed, signIn, signedInContext, waitSynced } from './helpers';
 import { commit } from '../scripts/emulator-rest.mjs';
 
@@ -57,10 +58,10 @@ test.describe('two phones', () => {
     await b.context.close();
   });
 
-  test('offline edits on one phone converge with the other without duplicates', async ({ browser }) => {
+  test('offline edits on one phone converge with the other without duplicates', async ({ browser, openPersistent }) => {
     await reseed('a');
     const a = await signedInContext(browser, ALEX);
-    const b = await signedInContext(browser, SAM);
+    const b = await openPersistent(SAM); // the phone that goes offline and restarts
     // Warm Sam's phone online: Today, Plan and Shop for the day.
     await goTab(b.page, 'Plan');
     await goTab(b.page, 'Shop');
