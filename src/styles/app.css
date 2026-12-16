@@ -356,9 +356,7 @@ p {
   opacity: 0;
   will-change: transform;
   transition:
-    transform 0.45s cubic-bezier(0.3, 1.45, 0.5, 1),
-    width 0.3s ease,
-    height 0.3s ease,
+    transform 0.5s cubic-bezier(0.3, 1.35, 0.5, 1),
     background-color 0.2s ease;
 }
 /* Lifted lens: clearer glass with a bright rim and a faint rainbow edge, drawn by a layer that
@@ -388,6 +386,8 @@ p {
 .nav .glass .nav-item,
 .nav .glass .nav-item.active {
   background: transparent;
+  /* iOS otherwise flashes its own grey box on the tapped tab before the lens arrives. */
+  -webkit-tap-highlight-color: transparent;
   will-change: transform;
   transition:
     transform 0.25s cubic-bezier(0.3, 1.45, 0.5, 1),
@@ -406,6 +406,7 @@ p {
 }
 .nav.rail-left .sync-badge.compact,
 .nav.rail-right .sync-badge.compact {
+  -webkit-tap-highlight-color: transparent;
   background: rgba(230, 239, 228, 0.6);
   -webkit-backdrop-filter: blur(20px) saturate(1.8);
   backdrop-filter: blur(20px) saturate(1.8);
