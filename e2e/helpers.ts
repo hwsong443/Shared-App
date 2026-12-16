@@ -186,18 +186,23 @@ const workerState = (page: Page) =>
 /**
  * B1: call while ONLINE, before any offline edit. With `registerType: 'prompt'` the worker never
  * claims open pages, so the document that registered it (and any document whose navigation began
- * before activation) is NOT controlled. Measured in Chromium at the old offline reloads: 7 of 11
- * pages were uncontrolled, depending on timing. If needed, one online reload of the same route
- * (the selected date is kept in session storage) yields a controlled document; then the shell is
- * known to serve offline navigations before connectivity is lost.
+ * before activation) is NOT controlled. Evidence: in Chromium, 7 of 11 offline-reload call sites
+ * started from an uncontrolled page; in CI WebKit (run 49853846032), an online page.reload() of an
+ * uncontrolled page still produced an uncontrolled page for 30 s, i.e. WebKit did not route that
+ * reload through the worker. A new navigation to the same route does go through the worker, so
+ * readiness is obtained with page.goto (the selected date is kept in session storage).
  */
 export async function ensureOfflineReady(page: Page) {
   const s0 = await workerState(page);
   expect(s0.online, 'ensureOfflineReady must run before disconnecting').toBe(true);
   await waitForOfflineShell(page);
   if (!(await workerState(page)).controller) {
-    await page.reload();
-    await page.waitForFunction(() => !!navigator.serviceWorker?.controller, null, { timeout: 30_000 });
+    await page.goto(new URL(page.url()).pathname + new URL(page.url()).search);
+    await page
+      .waitForFunction(() => !!navigator.serviceWorker?.controller, null, { timeout: 15_000 })
+      .catch(async (e: Error) => {
+        throw new Error(`still not controlled after a new navigation: ${JSON.stringify(await workerState(page))}`, { cause: e });
+      });
     await waitForOfflineShell(page);
   }
   const s = await workerState(page);
