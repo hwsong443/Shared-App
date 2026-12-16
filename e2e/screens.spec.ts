@@ -225,3 +225,32 @@ test('live resizing with an open meal dialog and on Shop keeps state, one status
   }
   await context.close();
 });
+
+test('folding and unfolding leaves the app exactly window-sized, with nothing to scroll', async ({ browser }) => {
+  await reseed('a');
+  const context = await browser.newContext({ viewport: { width: 382, height: 580 } });
+  const page = await context.newPage();
+  await signIn(page, ALEX);
+  await expect(page.getByTestId('today')).toBeVisible();
+  const fit = () =>
+    page.evaluate(() => {
+      const doc = document.scrollingElement!;
+      return {
+        vh: getComputedStyle(document.documentElement).getPropertyValue('--vh').trim(),
+        app: Math.round(document.querySelector('.app')!.getBoundingClientRect().height),
+        inner: window.innerHeight,
+        overflow: doc.scrollHeight - doc.clientHeight,
+        scrollY: window.scrollY,
+      };
+    });
+  // Folded → unfolded → folded → unfolded, as in the bug report.
+  for (const vp of [{ width: 951, height: 585 }, { width: 382, height: 580 }, { width: 951, height: 585 }, { width: 382, height: 618 }]) {
+    await page.setViewportSize(vp);
+    await expect.poll(async () => (await fit()).vh).toBe(`${vp.height}px`);
+    const f = await fit();
+    expect(f.app).toBe(f.inner);
+    expect(f.overflow).toBeLessThanOrEqual(0);
+    expect(f.scrollY).toBe(0);
+  }
+  await context.close();
+});

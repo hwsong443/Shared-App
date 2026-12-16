@@ -12,6 +12,22 @@ for (const type of ['gesturestart', 'gesturechange', 'gestureend']) {
   document.addEventListener(type, (e) => e.preventDefault(), { passive: false });
 }
 
+// The app fills exactly the window. iOS can keep 100dvh at the previous screen's height after the
+// phone is folded or unfolded, which leaves the whole app scrollable; so size it from the
+// window's current height on every resize, and put back any scroll that slipped in.
+function fitToWindow() {
+  document.documentElement.style.setProperty('--vh', `${window.innerHeight}px`);
+  if (window.scrollX || window.scrollY) window.scrollTo(0, 0);
+}
+fitToWindow();
+for (const type of ['resize', 'orientationchange']) {
+  window.addEventListener(type, () => {
+    fitToWindow();
+    // iOS can report the final size a frame later after folding or rotating.
+    requestAnimationFrame(() => requestAnimationFrame(fitToWindow));
+  });
+}
+
 const root = createRoot(document.getElementById('root')!);
 
 async function boot() {
