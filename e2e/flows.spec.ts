@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { ALEX, OUTSIDER, SAM, env, goTab, reseed, signIn, signedInContext, waitSynced } from './helpers';
+import { ALEX, OUTSIDER, SAM, env, goTab, offlineReload, reseed, signIn, signedInContext, waitSynced } from './helpers';
 import { commit } from '../scripts/emulator-rest.mjs';
 
 const row = (page: Page, name: string) => page.getByTestId('shop-row').filter({ hasText: name });
@@ -77,7 +77,7 @@ test.describe('two phones', () => {
     await expect(b.page.getByTestId('meal-dinner')).toContainText('3 servings');
 
     // Reload while offline: app shell from the service worker, data from the user's cache.
-    await b.page.reload();
+    await offlineReload(b.page);
     await expect(b.page.getByTestId('plan')).toBeVisible();
     await expect(b.page.getByTestId('meal-dinner')).toContainText('3 servings');
     await expect(b.page.getByTestId('sync-badge').first()).toHaveAttribute('data-state', /offline/);

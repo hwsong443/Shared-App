@@ -5,7 +5,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { itemDocId } from '../fixtures/demo-data.mjs';
 import { commit } from '../scripts/emulator-rest.mjs';
-import { ALEX, C, D, D1, SAM, env, goTab, openPlan, seedMealFixture, serverDoc, signedInContext, waitSynced } from './helpers';
+import { ALEX, C, D, D1, SAM, env, goTab, offlineReload, openPlan, seedMealFixture, serverDoc, signedInContext, waitSynced } from './helpers';
 
 test.describe.configure({ timeout: 150_000 });
 
@@ -97,7 +97,7 @@ test('descriptive tick and simultaneous identical ticks never double; offline re
   await setNeed(p2.page, 'Tomatoes', '1 kg');
   await row(p1.page, 'Tomatoes').getByRole('checkbox').check();
   await row(p2.page, 'Tomatoes').getByRole('checkbox').check();
-  await p1.page.reload(); // offline reload keeps the optimistic edits
+  await offlineReload(p1.page); // offline reload keeps the optimistic edits
   await expect(row(p1.page, 'Salt').getByRole('checkbox')).toBeChecked();
   await offline(p1.page, false);
   await offline(p2.page, false);
@@ -129,7 +129,7 @@ test('F11: offline purchase + reopen + reconnect: the accepted write clears, an 
     s.journal.add({ id: 'rejected1', kind: 'other', label: 'Bought rejected thing', createdAtMs: Date.now(), session: 'older', status: 'pending', local: true, ops: [{ path, data: { id: `${D}~rejected%7Cmass`, dateKey: D, key: 'rejected|mass', purchased: 'not-a-number', updatedBy: 'x' }, merge: true, stamp: ['updatedAt'] }] });
     s.bump();
   }, { D });
-  await p1.page.reload(); // close/reopen while offline: the purchase is still pending
+  await offlineReload(p1.page); // close/reopen while offline: the purchase is still pending
   await expect(row(p1.page, 'Lime').getByRole('checkbox')).toBeChecked();
   await offline(p1.page, false);
   await expect.poll(async () => (await item(LIME))?.purchased ?? null, { timeout: 30_000 }).not.toBeNull();
@@ -163,7 +163,7 @@ test('F11: successful offline edits (including one overwriting another) raise no
   await row(p1.page, 'Lime').getByRole('checkbox').check();
   await expect(row(p1.page, 'Lime').getByRole('checkbox')).toBeChecked();
   await row(p1.page, 'Lime').getByRole('checkbox').uncheck(); // a later change of ours overwrites the first
-  await p1.page.reload();
+  await offlineReload(p1.page);
   await expect(row(p1.page, 'Lime').getByRole('checkbox')).not.toBeChecked();
   await offline(p1.page, false);
   await expect.poll(async () => { const d = await item(LIME); return d ? d.purchased ?? 'none' : 'absent'; }, { timeout: 30_000 }).toBe('none');

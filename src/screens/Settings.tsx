@@ -479,6 +479,7 @@ function BackupPage() {
 
   const scan = async (r: ImportRunner) => {
     setBusy(true);
+    setMessage(null);
     try {
       setPreview(await r.scan(setProgress));
     } catch (e) {
@@ -492,6 +493,7 @@ function BackupPage() {
   const write = async () => {
     if (!runner || runner.busy) return;
     setBusy(true);
+    setMessage(null);
     setWriting(true);
     try {
       const r = await runner.write(setProgress);

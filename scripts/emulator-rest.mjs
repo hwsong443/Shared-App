@@ -86,5 +86,55 @@ export async function getDocRaw(fsHost, projectId, path) {
 
 export async function clearFirestore(fsHost, projectId) {
   assertDemoTarget(projectId, fsHost);
-  await fetch(`http://${fsHost}/emulator/v1/projects/${projectId}/databases/(default)/documents`, { method: 'DELETE' });
+  // Large emulator databases can take minutes to clear: no client-side timeout (fetch's
+  // default header timeout would abort the request).
+  const { request } = await import('node:http');
+  const [hostname, port] = fsHost.split(':');
+  await new Promise((resolve, reject) => {
+    const req = request({ hostname, port: Number(port), method: 'DELETE', path: `/emulator/v1/projects/${projectId}/databases/(default)/documents`, timeout: 0 }, (res) => {
+      res.resume();
+      res.on('end', () => (res.statusCode && res.statusCode < 300 ? resolve() : reject(new Error(`Clear failed: HTTP ${res.statusCode}`))));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+export function decodeValue(v) {
+  if ('stringValue' in v) return v.stringValue;
+  if ('integerValue' in v) return Number(v.integerValue);
+  if ('booleanValue' in v) return v.booleanValue;
+  if ('nullValue' in v) return null;
+  if ('doubleValue' in v) return v.doubleValue;
+  if ('timestampValue' in v) return { __ts: v.timestampValue };
+  if ('arrayValue' in v) return (v.arrayValue.values ?? []).map(decodeValue);
+  if ('mapValue' in v) return Object.fromEntries(Object.entries(v.mapValue.fields ?? {}).map(([k, x]) => [k, decodeValue(x)]));
+  return undefined;
+}
+
+/**
+ * Lists every document of one collection (owner read). Keyset pagination with runQuery ordered by
+ * document name (the list endpoint's page tokens get slow on large emulator collections).
+ */
+export async function listDocs(fsHost, projectId, collPath, pageSize = 2000) {
+  assertDemoTarget(projectId, fsHost);
+  const segs = collPath.split('/');
+  const collectionId = segs.pop();
+  const parent = `${base(fsHost, projectId)}${segs.length ? `/${segs.join('/')}` : ''}`;
+  const out = [];
+  let after = null;
+  for (;;) {
+    const structuredQuery = {
+      from: [{ collectionId }],
+      orderBy: [{ field: { fieldPath: '__name__' }, direction: 'ASCENDING' }],
+      limit: pageSize,
+      ...(after ? { startAt: { values: [{ referenceValue: after }], before: false } } : {}),
+    };
+    const res = await fetch(`${parent}:runQuery`, { method: 'POST', headers: owner, body: JSON.stringify({ structuredQuery }) });
+    if (!res.ok) throw new Error(`Query ${collPath} failed: ${await res.text()}`);
+    const rows = (await res.json()).filter((r) => r.document);
+    for (const r of rows) out.push({ id: r.document.name.split('/').pop(), data: decodeValue({ mapValue: { fields: r.document.fields ?? {} } }) });
+    if (rows.length < pageSize) return out;
+    after = rows.at(-1).document.name;
+  }
 }

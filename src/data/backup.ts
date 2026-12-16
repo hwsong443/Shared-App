@@ -27,6 +27,7 @@ import {
 } from 'firebase/firestore';
 import { BACKUP_SCHEMA, classifyRecord, fingerprint, flattenBackup, parseBackup, type BackupFile, type Collection, type ImportConflict } from '../domain/backup';
 import { EXPORT_ORDER, assemblePages, buildAndValidate, retire, runExport, type ExportManifest } from '../domain/exportJob';
+import { RESTORE_MAX_RECORDS, nextChunkEnd } from '../domain/restorePlan';
 import { newId } from '../domain/recipe';
 import { toExtra, toHead, toItem, toMeal, toVersion } from './convert';
 import { getConfig } from '../firebase/app';
@@ -35,8 +36,6 @@ import { HOUSEHOLD, paths } from './paths';
 import type { HouseholdStore } from './store';
 
 const SCAN_CHUNK = 300;
-/** Records per transaction: well under the 500-write limit; each record costs one read too. */
-const WRITE_CHUNK = 100;
 /** Conservative per-run budgets so a large restore can't use up a free day on its own. */
 export const RUN_READ_BUDGET = 20_000;
 export const RUN_WRITE_BUDGET = 8_000;
@@ -75,8 +74,36 @@ function isQuota(e: unknown) {
 }
 
 /** Test-only fault injection (demo/test builds read it; release builds never set it). */
-type Fault = { afterCommitBeforeCheckpoint?: boolean; holdChunkMs?: number; failNextCommit?: boolean; exportReadBudget?: number };
+type Fault = {
+  afterCommitBeforeCheckpoint?: boolean;
+  holdChunkMs?: number;
+  failNextCommit?: boolean;
+  exportReadBudget?: number;
+  /** Stop the preview scan (as a pause) once a checkpoint with at least this many records is persisted. */
+  stopScanAt?: number;
+  /** Stop writing (as a pause) once a checkpoint with at least this many written records is persisted. */
+  stopWriteAt?: number;
+};
 const fault = (): Fault => (getConfig().mode === 'demo' ? ((globalThis as { __mpFault?: Fault }).__mpFault ?? {}) : {});
+
+/** B5: structured restore progress for demo/test harnesses (never in release builds). */
+export interface RestoreDebug {
+  uid: string;
+  fingerprint: string;
+  total: number;
+  /** The durable checkpoint this run started from, or null for a fresh start. */
+  loaded: { phase: string; scanned: number; written: number } | null;
+  /** The first record index this run processed in each phase. */
+  firstScanStart: number | null;
+  firstWriteStart: number | null;
+  /** The last checkpoint confirmed written to storage. */
+  persisted: { phase: string; scanned: number; written: number } | null;
+}
+function restoreDebug(): RestoreDebug | null {
+  if (getConfig().mode !== 'demo') return null;
+  const g = globalThis as { __mpRestoreDebug?: RestoreDebug };
+  return g.__mpRestoreDebug ?? null;
+}
 
 // ---------- single running job (this tab and, where supported, other tabs) ----------
 let running = false;
@@ -303,7 +330,19 @@ export class ImportRunner {
     const saved = await this.jobs.get<ImportJob>('import');
     // Resume only an interrupted scan or write of THIS file for THIS account/household/schema.
     // A finished preview is recomputed, because the household may have changed since.
-    this.job = this.matches(saved) && (saved.phase === 'write' || (saved.phase === 'scan' && saved.scanned > 0)) ? saved : this.fresh();
+    const resumed = this.matches(saved) && (saved.phase === 'write' || (saved.phase === 'scan' && saved.scanned > 0));
+    this.job = resumed ? saved : this.fresh();
+    if (getConfig().mode === 'demo') {
+      (globalThis as { __mpRestoreDebug?: RestoreDebug }).__mpRestoreDebug = {
+        uid: this.store.uid,
+        fingerprint: this.fp,
+        total: this.records.length,
+        loaded: resumed ? { phase: saved.phase, scanned: saved.scanned, written: saved.written } : null,
+        firstScanStart: null,
+        firstWriteStart: null,
+        persisted: null,
+      };
+    }
     return this.job;
   }
 
@@ -311,6 +350,8 @@ export class ImportRunner {
     if (!this.job) return;
     try {
       await this.jobs.set('import', this.job);
+      const d = restoreDebug();
+      if (d) d.persisted = { phase: this.job.phase, scanned: this.job.scanned, written: this.job.written };
     } catch (e) {
       throw new CheckpointError('Couldn’t save restore progress on this device, so it stopped. Nothing after the last confirmed step was written.', { cause: e });
     }
@@ -337,6 +378,8 @@ export class ImportRunner {
           await this.save();
           throw new PausedError('Paused to leave the daily free quota for everyday use. Resume later; nothing was changed.');
         }
+        const dbg = restoreDebug();
+        if (dbg && dbg.firstScanStart === null) dbg.firstScanStart = job.scanned;
         const chunk = this.records.slice(job.scanned, job.scanned + SCAN_CHUNK);
         const byColl = new Map<Collection, string[]>();
         chunk.forEach((r) => byColl.set(r.collection, [...(byColl.get(r.collection) ?? []), r.id]));
@@ -364,6 +407,11 @@ export class ImportRunner {
         job.scanned += chunk.length;
         await this.save();
         onProgress({ phase: 'Checking existing data', done: job.scanned, total: this.records.length, message: '' });
+        const stopAt = fault().stopScanAt;
+        if (stopAt !== undefined && job.scanned >= stopAt && job.scanned < this.records.length) {
+          (globalThis as { __mpFault?: Fault }).__mpFault = { ...fault(), stopScanAt: undefined };
+          throw new PausedError(`Test barrier: preview stopped at ${job.scanned}.`);
+        }
       }
       if (job.phase === 'scan') {
         job.phase = 'ready';
@@ -388,17 +436,22 @@ export class ImportRunner {
       // Versions already known to conflict (from the preview) block the heads and meals that pin them.
       const blocked = new Set([...job.blockedVersions, ...job.conflicts.filter((c) => c.collection === 'recipeVersions').map((c) => c.id)]);
       let writes = 0;
+      let reads = 0;
       while (job.written < job.addIdx.length) {
         if (this.cancelRequested) {
           await this.save();
           return { added: job.added, skipped: job.skip + job.writeSkipped, conflicts: [...job.conflicts, ...job.writeConflicts], cancelled: true };
         }
         this.requireOnline();
-        if (this.store.optionalPaused || writes + WRITE_CHUNK > RUN_WRITE_BUDGET) {
+        if (this.store.optionalPaused || writes + RESTORE_MAX_RECORDS > RUN_WRITE_BUDGET || reads + RESTORE_MAX_RECORDS > RUN_READ_BUDGET) {
           await this.save();
           throw new PausedError('Paused to leave the daily free quota for everyday use. Resume later; nothing will be duplicated.');
         }
-        const slice = job.addIdx.slice(job.written, job.written + WRITE_CHUNK).map((i) => this.records[i]!);
+        // B3: chunk by collection within the rules' document-access budget (see restorePlan.ts).
+        const dbgW = restoreDebug();
+        if (dbgW && dbgW.firstWriteStart === null) dbgW.firstWriteStart = job.written;
+        const window = job.addIdx.slice(job.written, job.written + RESTORE_MAX_RECORDS).map((i) => this.records[i]!);
+        const slice = window.slice(0, nextChunkEnd(window, 0));
         const uid = this.store.uid;
         const db = this.store.db;
         let outcome: { added: number; skipped: number; conflicts: ImportConflict[]; newlyBlocked: string[] };
@@ -439,14 +492,16 @@ export class ImportRunner {
         } catch (e) {
           await this.save();
           if (isQuota(e)) throw new PausedError('Paused: the daily write quota is used up. Resume after it resets; nothing will be duplicated.', { cause: e });
-          throw new Error(`Restore stopped: ${(e as Error).message}. Everything confirmed so far is kept; you can resume.`, { cause: e });
+          const msg = String((e as Error).message ?? e);
+          throw new Error(`Restore stopped: ${msg.length > 160 ? `${msg.slice(0, 160)}…` : msg}. Everything confirmed so far is kept; you can resume.`, { cause: e });
         }
         if (fault().holdChunkMs) await new Promise((r) => setTimeout(r, fault().holdChunkMs));
         if (fault().afterCommitBeforeCheckpoint) {
           (globalThis as { __mpFault?: Fault }).__mpFault = { ...fault(), afterCommitBeforeCheckpoint: false };
           throw new Error('Simulated crash after commit, before checkpoint');
         }
-        writes += slice.length;
+        writes += outcome.added;
+        reads += slice.length; // the transaction re-read every target
         job.added += outcome.added;
         job.writeSkipped += outcome.skipped;
         job.writeConflicts.push(...outcome.conflicts);
@@ -455,6 +510,11 @@ export class ImportRunner {
         job.written += slice.length;
         await this.save();
         onProgress({ phase: 'Restoring', done: job.written, total: job.addIdx.length, message: '' });
+        const stopW = fault().stopWriteAt;
+        if (stopW !== undefined && job.written >= stopW && job.written < job.addIdx.length) {
+          (globalThis as { __mpFault?: Fault }).__mpFault = { ...fault(), stopWriteAt: undefined };
+          throw new PausedError(`Test barrier: restore stopped at ${job.written}.`);
+        }
       }
       job.phase = 'done';
       const report = { added: job.added, skipped: job.skip + job.writeSkipped, conflicts: [...job.conflicts, ...job.writeConflicts], cancelled: false };

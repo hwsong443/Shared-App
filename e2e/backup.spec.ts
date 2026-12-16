@@ -126,15 +126,16 @@ test('F07: double confirm runs one job; cancel during a held chunk stops after i
   await p1.page.getByTestId('confirm-import').dblclick();
   await expect(p1.page.getByTestId('cancel-import')).toBeVisible();
   await p1.page.getByTestId('cancel-import').click();
-  await expect(p1.page.getByTestId('backup-message')).toContainText('Restore stopped. 100 records were added before stopping', { timeout: 30_000 });
-  expect((await serverDoc(`shopExtras/${ids[99]}`))?.name).toBeTruthy();
-  expect(await serverDoc(`shopExtras/${ids[100]}`)).toBeNull();
+  await expect(p1.page.getByTestId('backup-message')).toContainText('Restore stopped. 18 records were added before stopping', { timeout: 30_000 });
+  // One chunk = 18 extras (rule-access budget, see restorePlan.ts).
+  expect((await serverDoc(`shopExtras/${ids[17]}`))?.name).toBeTruthy();
+  expect(await serverDoc(`shopExtras/${ids[18]}`)).toBeNull();
 
   // A failed commit writes nothing from that chunk and is reported; Resume continues.
   await p1.page.evaluate(() => ((window as unknown as { __mpFault: unknown }).__mpFault = { failNextCommit: true }));
   await p1.page.getByTestId('import-resume').click();
   await expect(p1.page.getByTestId('backup-message')).toContainText('Restore stopped: Simulated commit failure');
-  expect(await serverDoc(`shopExtras/${ids[100]}`)).toBeNull();
+  expect(await serverDoc(`shopExtras/${ids[18]}`)).toBeNull();
   await p1.page.getByTestId('import-resume').click();
   await expect(p1.page.getByTestId('backup-message')).toContainText('Restore finished: 250 added', { timeout: 30_000 });
   expect((await serverDoc(`shopExtras/${ids[249]}`))?.name).toBeTruthy();

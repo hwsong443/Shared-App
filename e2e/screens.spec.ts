@@ -195,3 +195,33 @@ test.describe('F15 single status and toast placement', () => {
     });
   }
 });
+
+test('live resizing with an open meal dialog and on Shop keeps state, one status and no extra listeners', async ({ browser }) => {
+  await reseed('a');
+  const context = await browser.newContext({ viewport: { width: 402, height: 874 } });
+  const page = await context.newPage();
+  await signIn(page, ALEX);
+  await goTab(page, 'Plan');
+  const listeners = () => page.evaluate(() => (globalThis as unknown as { __mpDebug: { ranges: Map<string, unknown> } }).__mpDebug.ranges.size);
+  await page.getByTestId('meal-lunch').getByRole('button', { name: /options/ }).click();
+  await page.getByRole('button', { name: /Change servings/ }).click();
+  await page.getByRole('button', { name: 'Increase servings' }).click();
+  const value = await page.getByRole('dialog').getByText(/^\d+$/).first().textContent();
+  const before = await listeners();
+  for (const vp of [{ width: 951, height: 585 }, { width: 594, height: 368 }, { width: 382, height: 580 }, { width: 669, height: 867 }, { width: 402, height: 874 }]) {
+    await page.setViewportSize(vp);
+    await expect(page.getByRole('button', { name: 'Save servings' })).toBeVisible();
+    await expect(page.getByRole('dialog').getByText(/^\d+$/).first()).toHaveText(value!);
+  }
+  // Layouts with a month calendar add one month range; listeners are keyed, so never duplicated.
+  expect(await listeners()).toBeLessThanOrEqual(before + 2);
+  await page.getByRole('button', { name: 'Back' }).click();
+  await page.keyboard.press('Escape');
+  await goTab(page, 'Shop');
+  for (const vp of [{ width: 382, height: 580 }, { width: 594, height: 406 }, { width: 951, height: 620 }, { width: 385, height: 571 }, { width: 320, height: 568 }]) {
+    await page.setViewportSize(vp);
+    await expect(page.getByTestId('shop')).toBeVisible();
+    await expect(page.getByTestId('sync-badge')).toHaveCount(1);
+  }
+  await context.close();
+});

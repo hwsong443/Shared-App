@@ -17,6 +17,7 @@ import { Shop } from './screens/Shop';
 import { Settings } from './screens/Settings';
 import { signOutSafely } from './screens/signOut';
 import { SyncBadge, ToastRegion } from './ui/components';
+import { SlotMenuHost } from './screens/SlotActions';
 import { IconBag, IconBook, IconCalendar, IconHome } from './ui/icons';
 import { navPlacement, useLayout } from './ui/layout';
 import { match, navigate, useLocation } from './ui/router';
@@ -235,6 +236,7 @@ function Shell() {
         <Routes />
       </main>
       {placement === 'bottom' && <Nav placement="bottom" />}
+      <SlotMenuHost />
       <ToastRegion />
       <UpdatePrompt />
     </div>

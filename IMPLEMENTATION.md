@@ -75,3 +75,19 @@ Scale (`npm run test:scale`, 10-year synthetic data, local emulator): cold load 
 Rejected: lazy-loading Settings (≈2 % of JS, everything is precached anyway); removing re2js (Firestore's own dependency).
 
 Baselines (before changes): `.local/bench-baseline.json`, `.local/perf-baseline.json` (git-ignored).
+
+## Pass 2 progress (base 90294d9)
+
+| ID | Status | Evidence | Next action |
+| --- | --- | --- | --- |
+| B1 | harness fixed in Chromium; WebKit gate OPEN | `offlineReload()` in `e2e/helpers.ts`: waits for an activated worker with `/index.html` precached, then proves a fresh, worker-controlled, offline document; used by all offline reloads. WebKit can't be downloaded here or in the desktop VM | owner: `npx playwright test --project webkit --repeat-each 5 e2e/coverage.spec.ts e2e/shopping.spec.ts` |
+| B2 | done (Chromium) | `src/data/coverage.ts` (slot mask / exact IDs, clean server results only), `store.ts`; `tests/unit/coverage.test.ts` (9); `e2e/coverage.spec.ts` (5, real IndexedDB eviction; item and meal cases fail under count-only logic) | WebKit |
+| B3 | reproduced → fixed | 120 heads + 60 meals restore failed (rules `getAfter` access limit); `src/domain/restorePlan.ts` collection-aware chunks ≤18 rule accesses; `tests/unit/restore-plan.test.ts`; `e2e/restore-limits.spec.ts` (25; 120+60) | scale restore (B6) |
+| B4 | reproduced (no guard) → fixed | `SlotActions.tsx` captures the reviewed cell at open; stale dialog replaces actions; `setMealReviewed`/`stillReviewed` in `actions.ts`; latest-version checks meal + head after the async load and at confirm; move uses the reviewed source; `e2e/meals.spec.ts` "B4 …" (7; 6 fail on the old SlotActions) | WebKit |
+| B5 | fixed | demo-only `__mpRestoreDebug` (loaded/persisted checkpoint, first processed range) and `stopScanAt`/`stopWriteAt` barriers in `data/backup.ts`; `scripts/scale/progress.mjs` + `tests/unit/scale-progress.test.ts`; `e2e/restore-resume.spec.ts` (resume + negative controls); scale reconnect now checks P1/P2/emulator content | — |
+| B6 | 1-year PASSED in full; 10-year gate OPEN | 1-year (`npm run test:scale -- --years 1`, exit 0): 8,865 records, restore into an empty household with preview (300), write (216) and commit-before-checkpoint interruptions, 0 mismatches, second import 0/0, both users see the plan (`.local/scale-report-1y-final.json`). 10-year: export of 84,486 records verified 0 mismatches against the source (757 s, 4 resumes, `.local/scale-report-10y-export.json`); restore preview interrupted at 2,100 and resumed exactly there (223 s); write phase stopped by me at 23,274/73,090 items when the emulator slowed to ~87 records/min (`.local/scale-report-10y-restore-partial.json`) | owner: `npm run test:scale -- --years 10 --restore-only .local/scale-backup-10y.json` (expect many hours on the emulator) |
+| P1 | measured; change rejected | `e2e/perf-launch.spec.ts` (MP_PERF=1, 5 runs): fresh sign-in → usable 549–651 ms median, returning cold 442–470, warm reload 315–369, cached date switch ~48 ms (n=30). Deferring warm-up until settled: no win beyond noise → reverted | — |
+| P2 | harness fixed, measured; 10-year in-app historic day 7.4 s, deep link (different week) 3.5 s, not traced | `e2e/perf.spec.ts` now measures tap → day usable per date (100 uncached days): median 72–74 ms, p95 112–127 ms; peak listeners 14, settled 2 | no change made |
+| P3 | algorithmic only | bench from pass 1; no render profiling this pass | unmeasured |
+| P4 | measured | coverage store at cap (1,200 entries): ~326 KB, stringify 0.65 ms (Node); unchanged values are no longer rewritten | — |
+| P5 | measured | restore chunks limited by rules (18 accesses); 1-year write 8,847 records in ~56 s; 10-year emulator writes slowed to ~87/min past ~22k items; second-import scan (all present) 804 s for 8,865 records — emulator-bound, cause not traced | no change made |

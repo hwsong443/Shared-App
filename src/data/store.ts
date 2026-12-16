@@ -31,7 +31,8 @@ import { shouldPauseOptional, validateUsageSummary, worstLevel, levelFor, SPARK_
 import { toExtra, toHead, toItem, toMeal, toVersion } from './convert';
 import { Journal, SESSION_ID, type JournalEntry, type WriteOp } from './journal';
 import { local, userKey } from './localStore';
-import { mealId, paths } from './paths';
+import { baselineFrom, covKey, COVERAGE_VERSION, datesIn, isCovered, parseStored, sameValue, type CoverageKind, type CoverageValue, type SnapDoc } from './coverage';
+import { paths } from './paths';
 
 export type SyncState = 'synced' | 'syncing' | 'offline' | 'offline-pending' | 'unavailable' | 'conflict' | 'failed';
 export type Availability = 'ready' | 'loading' | 'unavailable';
@@ -50,6 +51,10 @@ interface RangeSub {
   serverSeen: boolean;
   /** Listener keys (meals range, day items, day extras) that delivered any snapshot this session. */
   hydrated: Set<string>;
+  /** Kinds whose listener delivered a server result this session (its membership is current). */
+  serverKinds: Set<string>;
+  /** Current query membership (document IDs) per listener kind, from its latest snapshot. */
+  members: Map<string, Set<string>>;
 }
 
 export interface LocalUsage {
@@ -64,7 +69,8 @@ const SNAP = { serverTimestamps: 'estimate' } as const;
 function targetsOf(e: Pick<JournalEntry, 'target' | 'targets'>) {
   return e.targets ?? (e.target ? [e.target] : []);
 }
-const COVERAGE_MAX = 2400;
+const COVERAGE_MAX = 1200;
+const COVERAGE_STORE_KEY = 'coverage.v2:shared';
 /** Idle (grace-period) range listeners kept at most; older ones are disposed early. */
 const IDLE_LISTENERS_MAX = 12;
 
@@ -112,13 +118,9 @@ export class HouseholdStore {
   private meta = new Map<string, ListenerMeta>();
   private ranges = new Map<string, RangeSub>();
   private globalUnsubs: Unsubscribe[] = [];
-  /**
-   * F10: per-day coverage, recorded only from server-confirmed results: `${kind}:${date}` → number
-   * of server-confirmed documents. A day counts as complete offline only if this session's
-   * listener has hydrated it AND at least that many documents are present (partial cache
-   * eviction shows as unavailable, not as an empty day).
-   */
-  private coverage: Map<string, number>;
+  /** B2: per-day coverage by document identity (see coverage.ts), persisted per account. */
+  private coverage: Map<string, CoverageValue>;
+  private coverageDirty = false;
   private startedAt = Date.now();
   private versionLoads = new Map<string, Promise<RecipeVersion | null>>();
   /** Idle listener keys in release order, with their dispose functions. */
@@ -133,7 +135,10 @@ export class HouseholdStore {
     this.journal = new Journal(uid);
     // The legacy 'knownDays' list carried no counts, so it can't prove completeness: it's ignored
     // (those days are shown as unavailable offline until the next server-confirmed visit).
-    this.coverage = new Map(local.getJSON<[string, number][]>(userKey(uid, 'coverage'), []));
+    // Legacy count-only markers ('knownDays', v1 'coverage') are not proof of completeness.
+    local.remove(userKey(uid, 'coverage'));
+    local.remove(userKey(uid, 'knownDays'));
+    this.coverage = parseStored(local.getJSON<unknown>(userKey(uid, COVERAGE_STORE_KEY), null));
   }
 
   // ---------- shopping state (single mutation path) ----------
@@ -350,13 +355,13 @@ export class HouseholdStore {
     for (const k of keys) if (!this.meta.has(k)) this.meta.set(k, { fromCache: true, pending: false, error: null, serverSeen: false });
   }
 
-  private acquire(key: string, start: () => Unsubscribe[]): () => void {
+  private acquire(key: string, start: (sub: RangeSub) => Unsubscribe[]): () => void {
     let r = this.ranges.get(key);
     if (!r) {
       this.expect(key, ...(key.startsWith('day:') ? [`${key}:x`] : []));
-      r = { refs: 0, unsubs: [], disposeTimer: null, serverSeen: false, hydrated: new Set() };
+      r = { refs: 0, unsubs: [], disposeTimer: null, serverSeen: false, hydrated: new Set(), serverKinds: new Set(), members: new Map() };
       this.ranges.set(key, r);
-      r.unsubs = start();
+      r.unsubs = start(r);
     }
     if (r.disposeTimer) {
       clearTimeout(r.disposeTimer);
@@ -393,11 +398,13 @@ export class HouseholdStore {
   /** Listens to meals for a bounded inclusive date range. */
   watchMeals(start: string, end: string): () => void {
     const key = `meals:${start}:${end}`;
-    return this.acquire(key, () => [
+    return this.acquire(key, (sub) => [
       onSnapshot(
         query(paths.meals(this.db), where('dateKey', '>=', start), where('dateKey', '<=', end)),
         { includeMetadataChanges: true },
         (snap) => {
+          // A late snapshot from a disposed subscription must not touch current state.
+          if (this.disposed || this.ranges.get(key) !== sub) return;
           const changes = snap.docChanges();
           for (const ch of changes) {
             if (ch.type === 'removed') this.meals.delete(ch.doc.id);
@@ -407,11 +414,12 @@ export class HouseholdStore {
             }
           }
           this.track(key, snap.metadata.fromCache, snap.metadata.hasPendingWrites, snap.metadata.fromCache ? 0 : Math.max(1, changes.length));
-          const r = this.ranges.get(key);
-          r?.hydrated.add(key);
+          sub.hydrated.add(key);
+          sub.members.set(key, new Set(snap.docs.map((d) => d.id)));
           if (!snap.metadata.fromCache) {
-            if (r) r.serverSeen = true;
-            this.recordCoverage('meals', start, end, snap);
+            sub.serverSeen = true;
+            sub.serverKinds.add(key);
+            this.recordCoverage('meals', datesIn(start, end, (d) => addDays(d, 1)), snap);
           }
           for (const m of this.meals.values()) if (m.versionId && m.dateKey >= start && m.dateKey <= end) void this.ensureVersion(m.versionId);
           this.bump();
@@ -424,7 +432,8 @@ export class HouseholdStore {
   /** Listens to one date's shopping state (items + extras). */
   watchDay(dateKey: string): () => void {
     const key = `day:${dateKey}`;
-    const onSnap = (kind: 'items' | 'extras', metaKey: string) => (snap: QuerySnapshot) => {
+    const onSnap = (sub: RangeSub, kind: 'items' | 'extras', metaKey: string) => (snap: QuerySnapshot) => {
+      if (this.disposed || this.ranges.get(key) !== sub) return;
       const changes = snap.docChanges();
       for (const ch of changes) {
         if (kind === 'items') {
@@ -440,57 +449,59 @@ export class HouseholdStore {
         }
       }
       this.track(metaKey, snap.metadata.fromCache, snap.metadata.hasPendingWrites, snap.metadata.fromCache ? 0 : Math.max(1, changes.length));
-      this.ranges.get(key)?.hydrated.add(kind);
-      if (!snap.metadata.fromCache) this.recordCoverage(kind, dateKey, dateKey, snap);
+      sub.hydrated.add(kind);
+      sub.members.set(kind, new Set(snap.docs.map((d) => d.id)));
+      if (!snap.metadata.fromCache) {
+        sub.serverKinds.add(kind);
+        this.recordCoverage(kind, [dateKey], snap);
+      }
       this.bump();
     };
-    return this.acquire(key, () => [
-      onSnapshot(query(paths.shopItems(this.db), where('dateKey', '==', dateKey)), { includeMetadataChanges: true }, onSnap('items', key), (e) => this.onListenError(key, e)),
-      onSnapshot(query(paths.shopExtras(this.db), where('dateKey', '==', dateKey)), { includeMetadataChanges: true }, onSnap('extras', `${key}:x`), (e) => this.onListenError(`${key}:x`, e)),
+    return this.acquire(key, (sub) => [
+      onSnapshot(query(paths.shopItems(this.db), where('dateKey', '==', dateKey)), { includeMetadataChanges: true }, onSnap(sub, 'items', key), (e) => this.onListenError(key, e)),
+      onSnapshot(query(paths.shopExtras(this.db), where('dateKey', '==', dateKey)), { includeMetadataChanges: true }, onSnap(sub, 'extras', `${key}:x`), (e) => this.onListenError(`${key}:x`, e)),
     ]);
   }
 
-  /** Records per-day counts of server-confirmed documents (pending local writes never count). */
-  private recordCoverage(kind: 'meals' | 'items' | 'extras', start: string, end: string, snap: QuerySnapshot) {
-    if (snap.metadata.fromCache) return;
-    const counts = new Map<string, number>();
-    snap.forEach((d) => {
-      if (d.metadata.hasPendingWrites) return;
-      const k = String(d.get('dateKey'));
-      counts.set(k, (counts.get(k) ?? 0) + 1);
-    });
-    let d = start;
-    let guard = 0;
-    while (d <= end && guard++ < 62) {
-      const k = `${kind}:${d}`;
+  /**
+   * Records which documents the server confirmed per date (B2). Only a complete authoritative
+   * result counts: never the cache, and never a snapshot with unresolved local writes (the last
+   * trustworthy baseline is kept until a clean result replaces it). Unchanged values aren't
+   * rewritten to storage.
+   */
+  private recordCoverage(kind: CoverageKind, dates: string[], snap: QuerySnapshot) {
+    const docs: SnapDoc[] = snap.docs.map((d) => ({ id: d.id, dateKey: String(d.get('dateKey')) }));
+    const next = baselineFrom(kind, dates, docs, snap.metadata);
+    if (!next) return;
+    for (const [k, v] of next) {
+      if (sameValue(this.coverage.get(k), v)) continue;
       this.coverage.delete(k); // re-insert to keep recency order for the cap
-      this.coverage.set(k, counts.get(d) ?? 0);
-      d = addDays(d, 1);
+      this.coverage.set(k, v);
+      this.coverageDirty = true;
     }
     this.persistCoverage();
   }
   private persistCoverage() {
+    if (!this.coverageDirty) return;
     if (this.coverage.size > COVERAGE_MAX) this.coverage = new Map([...this.coverage].slice(this.coverage.size - COVERAGE_MAX));
-    local.setJSON(userKey(this.uid, 'coverage'), [...this.coverage]);
+    // If storage fails, the in-memory baseline still serves this session; after a restart the day
+    // is simply treated as unknown (conservative).
+    if (local.setJSON(userKey(this.uid, COVERAGE_STORE_KEY), { v: COVERAGE_VERSION, entries: [...this.coverage] })) this.coverageDirty = false;
   }
   /** Debug/tests: the persisted coverage entry for one day, if any. */
-  coverageOf(kind: string, dateKey: string): number | undefined {
-    return this.coverage.get(`${kind}:${dateKey}`);
-  }
-
-  private mealDocsFor(dateKey: string) {
-    return (this.meals.has(mealId(dateKey, 'lunch')) ? 1 : 0) + (this.meals.has(mealId(dateKey, 'dinner')) ? 1 : 0);
+  coverageOf(kind: CoverageKind, dateKey: string): CoverageValue | undefined {
+    return this.coverage.get(covKey(kind, dateKey));
   }
 
   /** Never show an uncached or partly evicted day as a known empty day. */
   mealsAvailability(dateKey: string): Availability {
-    const need = this.coverage.get(`meals:${dateKey}`);
+    const need = this.coverage.get(covKey('meals', dateKey));
     for (const [k, r] of this.ranges) {
       if (!k.startsWith('meals:')) continue;
       const [, a, b] = k.split(':');
       if (!(a! <= dateKey && dateKey <= b!)) continue;
       if (r.serverSeen) return 'ready';
-      if (need !== undefined && r.hydrated.has(k) && this.mealDocsFor(dateKey) >= need) return 'ready';
+      if (r.hydrated.has(k) && isCovered('meals', dateKey, need, r.members.get(k))) return 'ready';
     }
     return this.isOffline() ? 'unavailable' : 'loading';
   }
@@ -499,11 +510,9 @@ export class HouseholdStore {
     const meals = this.mealsAvailability(dateKey);
     if (meals !== 'ready') return meals;
     const r = this.ranges.get(`day:${dateKey}`);
-    const ok = (kind: 'items' | 'extras', have: number) => {
-      const need = this.coverage.get(`${kind}:${dateKey}`);
-      return !!r && r.hydrated.has(kind) && need !== undefined && have >= need;
-    };
-    if (ok('items', this.itemsFor(dateKey).length) && ok('extras', this.extrasFor(dateKey).length)) return 'ready';
+    const ok = (kind: 'items' | 'extras') =>
+      !!r && (r.serverKinds.has(kind) || (r.hydrated.has(kind) && isCovered(kind, dateKey, this.coverage.get(covKey(kind, dateKey)), r.members.get(kind))));
+    if (ok('items') && ok('extras')) return 'ready';
     return this.isOffline() ? 'unavailable' : 'loading';
   }
 
@@ -590,9 +599,10 @@ export class HouseholdStore {
       // getDocs can silently fall back to the cache while nominally online: only a server result
       // establishes coverage, and an interrupted warm-up simply records nothing.
       if (meals.metadata.fromCache || items.metadata.fromCache || extras.metadata.fromCache) return;
-      this.recordCoverage('meals', start, end, meals);
-      this.recordCoverage('items', addDays(today, -1), addDays(today, 7), items);
-      this.recordCoverage('extras', addDays(today, -1), addDays(today, 7), extras);
+      const next = (d: string) => addDays(d, 1);
+      this.recordCoverage('meals', datesIn(start, end, next), meals);
+      this.recordCoverage('items', datesIn(addDays(today, -1), addDays(today, 7), next), items);
+      this.recordCoverage('extras', datesIn(addDays(today, -1), addDays(today, 7), next), extras);
       const versionIds = new Set<string>();
       meals.forEach((m) => {
         const v = m.get('versionId');

@@ -236,6 +236,28 @@ export function setMeal(store: HouseholdStore, dateKey: string, slot: Slot, choi
   return makeUndo(store, label, [{ ...before, changeId: base }], produced);
 }
 
+/** True if the local copy of the cell still has the revision the user reviewed. */
+export function stillReviewed(store: HouseholdStore, reviewed: CellSnapshot): boolean {
+  return (store.meals.get(mealId(reviewed.dateKey, reviewed.slot))?.changeId ?? null) === reviewed.changeId;
+}
+
+/**
+ * B4: applies a decision the user made while looking at `reviewed`. The write is conditional on
+ * exactly that revision (also when replayed offline), and Undo restores exactly that state.
+ * Refused locally if the cell already changed; never retried against a newer revision.
+ */
+export function setMealReviewed(store: HouseholdStore, reviewed: CellSnapshot, choice: MealChoice | null, label: string): Undo | null {
+  if (!stillReviewed(store, reviewed)) return null;
+  const produced = writeCells(store, [{ dateKey: reviewed.dateKey, slot: reviewed.slot, choice, expected: reviewed.changeId }], label, {
+    type: 'set',
+    dateKey: reviewed.dateKey,
+    slot: reviewed.slot,
+    choice,
+    before: reviewed,
+  });
+  return makeUndo(store, label, [reviewed], produced);
+}
+
 export interface MoveTarget extends CellRef {
   /** The destination exactly as resolved and shown to the user. */
   changeId: string | null;
@@ -246,8 +268,8 @@ export interface MoveTarget extends CellRef {
  * Moves a meal atomically: the source is cleared and the destination set in one batch, each
  * conditional on the revision the user saw. Purchases and manual extras stay on their dates.
  */
-export function moveMeal(store: HouseholdStore, from: Meal, to: MoveTarget): Undo {
-  const choice = choiceOf(from);
+export function moveMeal(store: HouseholdStore, from: Meal | CellSnapshot, to: MoveTarget): Undo {
+  const choice = 'choice' in from ? from.choice : choiceOf(from);
   if (!choice) return () => ({ kind: 'already' });
   if (from.dateKey === to.dateKey && from.slot === to.slot) return () => ({ kind: 'already' });
   const source: CellSnapshot = { dateKey: from.dateKey, slot: from.slot, choice, changeId: from.changeId };

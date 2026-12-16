@@ -5,7 +5,7 @@
  */
 import { expect, test, type Page } from '@playwright/test';
 import {
-  A, ALEX, B, C, D, D1, HD, SAM, chooseRecipe, env, goTab, openPlan, seedMealFixture, serverCell, serverDoc, signedInContext, startMove, waitSynced,
+  A, ALEX, B, C, D, D1, HD, SAM, chooseRecipe, env, goTab, offlineReload, openPlan, seedMealFixture, serverCell, serverDoc, signedInContext, startMove, waitSynced,
 } from './helpers';
 import { commit } from '../scripts/emulator-rest.mjs';
 
@@ -191,7 +191,7 @@ test.describe('F02/F04 offline: rejection after reload, reconciliation and revie
     await p1.page.getByRole('button', { name: 'Move', exact: true }).click();
     await expect(cell(p1.page, 'lunch')).toContainText('Choose recipe'); // optimistic only
     await chooseRecipe(p2.page, D1, 'lunch', C.name);
-    await p1.page.reload();
+    await offlineReload(p1.page);
     await expect(p1.page.getByTestId('plan')).toBeVisible();
     await p1.context.setOffline(false);
     await expect(p1.page.getByTestId('sync-badge').first()).toHaveAttribute('data-state', 'conflict', { timeout: 20_000 });
@@ -221,7 +221,7 @@ test.describe('F02/F04 offline: rejection after reload, reconciliation and revie
     await undo(p1.page).click();
     await expect(cell(p1.page, 'lunch')).toContainText(A.name); // optimistic only
     await chooseRecipe(p2.page, D, 'lunch', C.name);
-    await p1.page.reload();
+    await offlineReload(p1.page);
     await p1.context.setOffline(false);
     await expect(p1.page.getByTestId('sync-badge').first()).toHaveAttribute('data-state', 'conflict', { timeout: 20_000 });
     await expectServer(D, 'lunch', C.recipeId);
@@ -342,5 +342,127 @@ test.describe('F14 latest-version preview', () => {
     await page.getByRole('button', { name: 'Keep this version' }).click();
     expect((await serverCell(D1, 'lunch'))?.versionId).toBe('ver-f14-a');
     await context.close();
+  });
+});
+
+test.describe('B4 every open meal action is bound to the reviewed source revision', () => {
+  const openMenu = async (page: Page, slot: 'lunch' | 'dinner') => {
+    await cell(page, slot).getByRole('button', { name: /options/ }).click();
+  };
+  const servingsTo5 = async (page: Page) => {
+    await page.getByRole('button', { name: /Change servings/ }).click();
+    for (let i = 0; i < 3; i++) await page.getByRole('button', { name: 'Increase servings' }).click();
+  };
+  const p2Servings = async (page: Page, slot: 'lunch' | 'dinner') => {
+    await openPlan(page, D);
+    await openMenu(page, slot);
+    await page.getByRole('button', { name: /Change servings/ }).click();
+    await page.getByRole('button', { name: 'Increase servings' }).click();
+    await page.getByRole('button', { name: 'Save servings' }).click();
+  };
+  const p2Remove = async (page: Page) => {
+    await openPlan(page, D);
+    await openMenu(page, 'lunch');
+    await page.getByRole('button', { name: /Remove from lunch/ }).click();
+    await expect(cell(page, 'lunch')).toContainText('Choose recipe');
+  };
+
+  const cases: [string, (p2: Page) => Promise<void>][] = [
+    ['P2 replaces A with C', (p2) => chooseRecipe(p2, D, 'lunch', C.name)],
+    ['P2 changes A’s servings', (p2) => p2Servings(p2, 'lunch')],
+    ['P2 clears the slot', (p2) => p2Remove(p2)],
+    ['P2 changes away and back to the same A', async (p2) => {
+      await chooseRecipe(p2, D, 'lunch', C.name);
+      await expect.poll(async () => (await serverCell(D, 'lunch'))?.recipeId).toBe(C.recipeId);
+      await p2.goto(`/plan?d=${D}`);
+      await openMenu(p2, 'lunch');
+      await p2.getByRole('button', { name: 'Replace recipe' }).click();
+      await p2.getByTestId('pick-row').filter({ hasText: A.name }).click();
+      await p2.getByTestId('add-to-slot').click();
+      const replace = p2.getByRole('button', { name: 'Replace', exact: true });
+      if (await replace.isVisible().catch(() => false)) await replace.click();
+      await expect.poll(async () => (await serverCell(D, 'lunch'))?.recipeId, { timeout: 15_000 }).toBe(A.recipeId);
+    }],
+  ];
+  for (const [name, act] of cases) {
+    test(`servings decision on A is not applied after: ${name}`, async ({ browser }) => {
+      await seedMealFixture();
+      const p1 = await signedInContext(browser, ALEX);
+      const p2 = await signedInContext(browser, SAM);
+      await openPlan(p1.page, D);
+      await waitSynced(p1.page);
+      const before = (await serverCell(D, 'lunch'))!.changeId;
+      await openMenu(p1.page, 'lunch');
+      await servingsTo5(p1.page);
+      await act(p2.page);
+      await expect.poll(async () => (await serverCell(D, 'lunch'))?.changeId, { timeout: 15_000 }).not.toBe(before);
+      const after = await serverCell(D, 'lunch');
+      // P1 receives the change: the dialog stops acting and says why; Save is gone.
+      await expect(p1.page.getByTestId('slot-stale')).toContainText('changed on the other phone', { timeout: 15_000 });
+      await expect(p1.page.getByRole('button', { name: 'Save servings' })).toHaveCount(0);
+      await p1.page.getByTestId('slot-stale').getByRole('button', { name: 'Close' }).click();
+      expect(await serverCell(D, 'lunch')).toEqual(after);
+      expect(after?.servings ?? null).not.toBe(5);
+      await p1.context.close();
+      await p2.context.close();
+    });
+  }
+
+  test('move: the source changes while the destination confirmation is visible → neither cell changes', async ({ browser }) => {
+    await seedMealFixture();
+    const p1 = await signedInContext(browser, ALEX);
+    const p2 = await signedInContext(browser, SAM);
+    await openPlan(p1.page, D);
+    await waitSynced(p1.page);
+    await startMove(p1.page, 'lunch', D, 'dinner', 'occupied');
+    await p1.page.getByRole('button', { name: 'Move', exact: true }).click();
+    await expect(p1.page.getByRole('button', { name: 'Replace', exact: true })).toBeVisible();
+    const dinner = await serverCell(D, 'dinner');
+    await p2Servings(p2.page, 'lunch');
+    await expect(p1.page.getByTestId('slot-stale')).toBeVisible({ timeout: 15_000 });
+    await expect(p1.page.getByRole('button', { name: 'Replace', exact: true })).toHaveCount(0);
+    expect(await serverCell(D, 'dinner')).toEqual(dinner);
+    expect((await serverCell(D, 'lunch'))?.recipeId).toBe(A.recipeId);
+    await p1.context.close();
+    await p2.context.close();
+  });
+
+  test('latest version: the recipe head changes after the preview → fresh review, nothing written', async ({ browser }) => {
+    await seedMealFixture(); // D lunch pinned to A v1; head at v2
+    const p1 = await signedInContext(browser, ALEX);
+    await openPlan(p1.page, D);
+    await waitSynced(p1.page);
+    const before = await serverCell(D, 'lunch');
+    await openMenu(p1.page, 'lunch');
+    await p1.page.getByRole('button', { name: 'Use latest recipe version' }).click();
+    await expect(p1.page.locator('.diff-list')).toContainText('Pine nuts');
+    // P2 edits the library recipe (new head revision) while the preview is visible.
+    const head = await serverDoc(`recipes/${A.recipeId}`);
+    await commit(env.fsHost, env.projectId, [{ path: `households/shared/recipes/${A.recipeId}`, data: { ...head, currentVersionId: A.v1, changeId: 'b4-head', baseChangeId: head!.changeId, updatedBy: SAM.uid }, serverTime: ['updatedAt'] }]);
+    await expect(p1.page.getByTestId('slot-stale')).toContainText('recipe was just edited', { timeout: 15_000 });
+    expect(await serverCell(D, 'lunch')).toEqual(before);
+    await p1.context.close();
+  });
+
+  test('race: P1 decided before seeing P2’s replacement (offline); the replayed write is rejected and C is untouched', async ({ browser }) => {
+    await seedMealFixture();
+    const p1 = await signedInContext(browser, ALEX);
+    const p2 = await signedInContext(browser, SAM);
+    await openPlan(p1.page, D);
+    await waitSynced(p1.page);
+    await p1.context.setOffline(true);
+    await openMenu(p1.page, 'lunch');
+    await servingsTo5(p1.page);
+    await chooseRecipe(p2.page, D, 'lunch', C.name);
+    await expect.poll(async () => (await serverCell(D, 'lunch'))?.recipeId).toBe(C.recipeId);
+    const c = await serverCell(D, 'lunch');
+    // P1's local check passes (it hasn't seen C); the server must refuse the stale write.
+    await p1.page.getByRole('button', { name: 'Save servings' }).click();
+    await p1.context.setOffline(false);
+    await expect(p1.page.getByTestId('sync-badge').first()).toHaveAttribute('data-state', 'conflict', { timeout: 30_000 });
+    expect(await serverCell(D, 'lunch')).toEqual(c);
+    await expect(cell(p1.page, 'lunch')).toContainText(C.name);
+    await p1.context.close();
+    await p2.context.close();
   });
 });

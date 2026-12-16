@@ -64,6 +64,9 @@ interface UiState {
   toast: Toast | null;
   showToast: (message: string, undo?: () => unknown, action?: Toast['action']) => void;
   dismissToast: () => void;
+  /** The open meal menu, hosted above the layout so rotation/fold changes don't close it. */
+  slotMenu: { dateKey: string; slot: 'lunch' | 'dinner' } | null;
+  setSlotMenu: (m: { dateKey: string; slot: 'lunch' | 'dinner' } | null) => void;
 }
 
 const UiCtx = createContext<UiState | null>(null);
@@ -98,6 +101,7 @@ export function UiProvider({ children, initialToday }: { children: ReactNode; in
   });
   const [recipeQuery, setQ] = useState<string>(() => readSession('mp:q', ''));
   const [toast, setToast] = useState<Toast | null>(null);
+  const [slotMenu, setSlotMenu] = useState<UiState['slotMenu']>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const setSelectedDate = useCallback(
@@ -124,8 +128,8 @@ export function UiProvider({ children, initialToday }: { children: ReactNode; in
   }, []);
 
   const value = useMemo(
-    () => ({ selectedDate, setSelectedDate, recipeQuery, setRecipeQuery, toast, showToast, dismissToast }),
-    [selectedDate, setSelectedDate, recipeQuery, setRecipeQuery, toast, showToast, dismissToast],
+    () => ({ selectedDate, setSelectedDate, recipeQuery, setRecipeQuery, toast, showToast, dismissToast, slotMenu, setSlotMenu }),
+    [selectedDate, setSelectedDate, recipeQuery, setRecipeQuery, toast, showToast, dismissToast, slotMenu],
   );
   return <UiCtx.Provider value={value}>{children}</UiCtx.Provider>;
 }

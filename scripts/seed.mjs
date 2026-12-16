@@ -67,7 +67,7 @@ export function householdDocs(members = DEMO_USERS.map((u) => u.uid), timeZone =
 }
 
 /**
- * @param {{ authHost: string, fsHost: string, projectId: string, fixture?: 'a'|'b'|'none', dates?: string[], reset?: boolean, ifEmpty?: boolean, outsider?: boolean, resetAuth?: boolean }} o
+ * @param {{ authHost: string, fsHost: string, projectId: string, fixture?: 'a'|'b'|'none'|'empty', dates?: string[], reset?: boolean, ifEmpty?: boolean, outsider?: boolean, resetAuth?: boolean }} o
  */
 export async function seed(o) {
   assertDemoTarget(o.projectId, o.authHost, o.fsHost);
@@ -78,6 +78,11 @@ export async function seed(o) {
   }
   for (const u of DEMO_USERS) await createUser(o.authHost, o.projectId, u);
   if (o.outsider !== false) await createUser(o.authHost, o.projectId, OUTSIDER);
+  // 'empty': only the account/membership/household setup (no library, plan or shopping data).
+  if (o.fixture === 'empty') {
+    await commit(o.fsHost, o.projectId, householdDocs());
+    return { seeded: true };
+  }
   const fixture = o.fixture === 'b' ? FIXTURE_B : o.fixture === 'none' ? { meals: [], purchases: [] } : FIXTURE_A;
   const docs = [...householdDocs(), ...recipeDocs()];
   for (const d of o.dates?.length ? o.dates : [FIXTURE_DATE]) docs.push(...dayDocs(fixture, d));

@@ -14,7 +14,7 @@ export const SAM = DEMO_USERS[1]!;
 export { OUTSIDER, FIXTURE_DATE };
 
 /** Fresh, deterministic data for each test. */
-export async function reseed(fixture: 'a' | 'b' | 'none' = 'a', opts: { keepAuth?: boolean } = {}) {
+export async function reseed(fixture: 'a' | 'b' | 'none' | 'empty' = 'a', opts: { keepAuth?: boolean } = {}) {
   await seed({ ...env, fixture, reset: true, resetAuth: !opts.keepAuth, dates: [FIXTURE_DATE] });
 }
 
@@ -142,4 +142,80 @@ export async function chooseRecipe(page: Page, dateKey: string, slot: 'lunch' | 
   const replace = page.getByRole('button', { name: 'Replace', exact: true });
   if (await replace.isVisible().catch(() => false)) await replace.click();
   await expect(page.getByTestId(`meal-${slot}`)).toContainText(name);
+}
+
+/**
+ * B1: readiness barrier before an offline reload. The service worker that will answer the
+ * navigation must be ACTIVATED with the app shell precached (worker readiness alone does not prove
+ * the precache is complete), and Firestore must have flushed the current state to IndexedDB is the
+ * caller's job (wait for the expected UI/pending state first). Never waits for server
+ * acknowledgement of an intentionally offline write.
+ */
+export async function waitForOfflineShell(page: Page) {
+  await page.waitForFunction(
+    async () => {
+      const reg = await navigator.serviceWorker?.getRegistration();
+      if (reg?.active?.state !== 'activated') return false;
+      for (const name of await caches.keys()) {
+        const c = await caches.open(name);
+        for (const req of await c.keys()) if (new URL(req.url).pathname === '/index.html') return true;
+      }
+      return false;
+    },
+    null,
+    { timeout: 30_000, polling: 100 },
+  );
+}
+
+/**
+ * Disconnects and reloads, then proves a FRESH document booted offline (not the previous DOM),
+ * served by the service worker, with the browser reporting no connection.
+ */
+export async function offlineReload(page: Page) {
+  await waitForOfflineShell(page);
+  await page.evaluate(() => ((window as unknown as { __mpPrevDoc?: boolean }).__mpPrevDoc = true));
+  await page.context().setOffline(true);
+  await page.reload();
+  await page.waitForFunction(() => document.readyState !== 'loading');
+  const fresh = await page.evaluate(() => ({
+    prev: (window as unknown as { __mpPrevDoc?: boolean }).__mpPrevDoc === true,
+    online: navigator.onLine,
+    controlled: !!navigator.serviceWorker?.controller,
+  }));
+  expect(fresh.prev, 'the previous document survived; the reload did not happen').toBe(false);
+  expect(fresh.online).toBe(false);
+  expect(fresh.controlled, 'the offline document was not served by the service worker').toBe(true);
+}
+
+/** Test-only cache eviction: removes documents from the Firestore SDK's IndexedDB remote-document cache. */
+export async function evictCached(page: Page, docs: { collection: string; id: string }[]) {
+  const removed = await page.evaluate(async (targets) => {
+    const name = (await indexedDB.databases()).map((d) => d.name ?? '').find((n) => n.startsWith('firestore/') && n.endsWith('/main'));
+    if (!name) return -1;
+    const db: IDBDatabase = await new Promise((res, rej) => {
+      const q = indexedDB.open(name);
+      q.onsuccess = () => res(q.result);
+      q.onerror = () => rej(q.error);
+    });
+    const tx = db.transaction('remoteDocumentsV14', 'readwrite');
+    const st = tx.objectStore('remoteDocumentsV14');
+    let n = 0;
+    await new Promise<void>((res) => {
+      const cur = st.openCursor();
+      cur.onsuccess = () => {
+        const c = cur.result;
+        if (!c) return res();
+        const [, group, , id] = c.primaryKey as [string[], string, unknown, string];
+        if (targets.some((t) => t.collection === group && t.id === id)) {
+          c.delete();
+          n++;
+        }
+        c.continue();
+      };
+    });
+    await new Promise((res) => (tx.oncomplete = res));
+    db.close();
+    return n;
+  }, docs);
+  expect(removed, 'evicted cache entries').toBe(docs.length);
 }

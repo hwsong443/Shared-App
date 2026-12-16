@@ -1,17 +1,16 @@
-import { useState } from 'react';
 import { tickRow, updateExtra } from '../data/actions';
-import { useStore } from '../data/context';
+import { useStore, useUi } from '../data/context';
 import type { DayView, SlotView } from '../data/hooks';
 import type { ShoppingRow } from '../domain/shopping';
 import type { Slot } from '../domain/types';
 import { MealCard, Progress, Unavailable } from '../ui/components';
 import { IconBag, IconCheck, IconChevronRight, IconMoon, IconSun } from '../ui/icons';
 import { navigate } from '../ui/router';
-import { SlotMenu, openPinned } from './SlotActions';
+import { openPinned } from './SlotActions';
 
 export function DayMeals({ view, cornerOpens = false }: { view: DayView; cornerOpens?: boolean }) {
   const store = useStore();
-  const [menu, setMenu] = useState<Slot | null>(null);
+  const { setSlotMenu } = useUi();
   const card = (s: SlotView) => (
     <MealCard
       key={s.slot}
@@ -23,7 +22,7 @@ export function DayMeals({ view, cornerOpens = false }: { view: DayView; cornerO
       onRetry={s.meal?.versionId ? () => store.retryVersions([s.meal!.versionId!]) : undefined}
       onOpen={() => openPinned(s)}
       onChoose={() => navigate(`/plan/choose/${s.slot}`)}
-      onMenu={s.meal ? () => (cornerOpens ? openPinned(s) : setMenu(s.slot)) : undefined}
+      onMenu={s.meal ? () => (cornerOpens ? openPinned(s) : setSlotMenu({ dateKey: view.dateKey, slot: s.slot })) : undefined}
       menuStyle={cornerOpens ? 'chevron' : 'dots'}
     />
   );
@@ -31,7 +30,6 @@ export function DayMeals({ view, cornerOpens = false }: { view: DayView; cornerO
     <div className="meal-grid">
       {card(view.slots.lunch)}
       {card(view.slots.dinner)}
-      {menu && <SlotMenu view={view.slots[menu]} dateKey={view.dateKey} open onClose={() => setMenu(null)} />}
     </div>
   );
 }

@@ -98,8 +98,19 @@ export function useDay(dateKey: string, opts: { shopping?: boolean } = {}): DayV
     [requirements, rev, dateKey],
   );
 
+  // P1/P2 measurement: mark the first moment this date's meals, versions and list are usable.
+  const usable = availability === 'ready' && (!wantShopping || shopping !== null) && [slots.lunch, slots.dinner].every((s) => s.status === 'ready');
+  useEffect(() => {
+    if (usable && !markedUsable.has(dateKey) && typeof performance !== 'undefined') {
+      markedUsable.add(dateKey);
+      performance.mark(`mp:day-usable:${dateKey}`);
+    }
+  }, [usable, dateKey]);
+
   return { dateKey, availability, slots, shopping, shoppingAvailability };
 }
+
+const markedUsable = new Set<string>();
 
 export function useLibrary(): { heads: RecipeHead[]; deleted: RecipeHead[] } {
   const store = useStore();
