@@ -5,7 +5,7 @@
  */
 import { expect, test, type Page } from '@playwright/test';
 import {
-  A, ALEX, B, C, D, D1, HD, SAM, chooseRecipe, env, goTab, offlineReload, openPlan, seedMealFixture, serverCell, serverDoc, signedInContext, startMove, waitSynced,
+  A, ALEX, B, C, D, D1, HD, SAM, chooseRecipe, ensureOfflineReady, env, goTab, offlineReload, openPlan, seedMealFixture, serverCell, serverDoc, signedInContext, startMove, waitSynced,
 } from './helpers';
 import { commit } from '../scripts/emulator-rest.mjs';
 
@@ -134,6 +134,8 @@ test.describe('F02 stale Undo is refused, never overwriting a newer edit', () =>
     const p1 = await signedInContext(browser, ALEX);
     const p2 = await signedInContext(browser, SAM);
     await openPlan(p1.page, D);
+    await waitSynced(p1.page);
+    await ensureOfflineReady(p1.page);
     await cell(p1.page, 'lunch').getByRole('button', { name: /options/ }).click();
     await p1.page.getByRole('button', { name: /Remove from lunch/ }).click();
     await expectServer(D, 'lunch', null);
@@ -184,6 +186,7 @@ test.describe('F02/F04 offline: rejection after reload, reconciliation and revie
     await openPlan(p1.page, D);
     await expect(cell(p1.page, 'lunch')).toContainText(A.name);
     await waitSynced(p1.page);
+    await ensureOfflineReady(p1.page);
     await startMove(p1.page, 'lunch', D1, 'lunch', 'absent');
     await p1.context.setOffline(true);
     await expect(p1.page.getByTestId('sync-badge').first()).toHaveAttribute('data-state', /offline/);

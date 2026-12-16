@@ -5,7 +5,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { itemDocId } from '../fixtures/demo-data.mjs';
 import { commit } from '../scripts/emulator-rest.mjs';
-import { ALEX, C, D, D1, SAM, env, goTab, offlineReload, openPlan, seedMealFixture, serverDoc, signedInContext, waitSynced } from './helpers';
+import { ALEX, C, D, D1, SAM, ensureOfflineReady, env, goTab, offlineReload, openPlan, seedMealFixture, serverDoc, signedInContext, waitSynced } from './helpers';
 
 test.describe.configure({ timeout: 150_000 });
 
@@ -91,6 +91,8 @@ test('descriptive tick and simultaneous identical ticks never double; offline re
     await expect(row(p, 'Salt')).toContainText('to taste');
     await waitSynced(p);
   }
+  await ensureOfflineReady(p1.page);
+  await expect(row(p1.page, 'Salt')).toContainText('to taste');
   await offline(p1.page, true);
   await offline(p2.page, true);
   await row(p1.page, 'Salt').getByRole('checkbox').check();
@@ -119,6 +121,8 @@ test('F11: offline purchase + reopen + reconnect: the accepted write clears, an 
   await goTab(p1.page, 'Shop');
   await expect(row(p1.page, 'Lime')).toBeVisible();
   await waitSynced(p1.page);
+  await ensureOfflineReady(p1.page);
+  await expect(row(p1.page, 'Lime')).toBeVisible();
   await offline(p1.page, true);
   await row(p1.page, 'Lime').getByRole('checkbox').check();
   // Fault injection: an earlier session's queued write the server will never have accepted
@@ -159,6 +163,8 @@ test('F11: successful offline edits (including one overwriting another) raise no
   await openPlan(p1.page, D);
   await goTab(p1.page, 'Shop');
   await waitSynced(p1.page);
+  await ensureOfflineReady(p1.page);
+  await expect(row(p1.page, 'Lime')).toBeVisible();
   await offline(p1.page, true);
   await row(p1.page, 'Lime').getByRole('checkbox').check();
   await expect(row(p1.page, 'Lime').getByRole('checkbox')).toBeChecked();

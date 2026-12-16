@@ -6,7 +6,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { itemDocId } from '../fixtures/demo-data.mjs';
 import { commit } from '../scripts/emulator-rest.mjs';
-import { A, ALEX, C, D, HD, env, evictCached, goTab, offlineReload, openPlan, seedMealFixture, signedInContext, waitSynced } from './helpers';
+import { A, ALEX, C, D, HD, ensureOfflineReady, env, evictCached, goTab, offlineReload, openPlan, seedMealFixture, serverCell, signedInContext, waitForQueuedWrites, waitSynced } from './helpers';
 
 test.describe.configure({ timeout: 150_000 });
 const H = 'households/shared';
@@ -48,22 +48,43 @@ test('lunch A confirmed; restart offline with lunch evicted and only a new pendi
   await openPlan(page, HD);
   await expect(page.getByTestId('meal-lunch')).toContainText(A.name);
   await waitSynced(page);
+  // Online: the shell is installed and THIS document is controlled (may reload the same route once).
+  await ensureOfflineReady(page);
+  await expect(page.getByTestId('meal-lunch')).toContainText(A.name);
+  await waitSynced(page);
+  const coverage = () => page.evaluate((d) => {
+    const k = Object.keys(localStorage).find((x) => x.endsWith(':coverage.v2:shared'));
+    const e = k ? (JSON.parse(localStorage.getItem(k)!).entries as [string, unknown][]).find(([key]) => key === `meals:${d}`) : undefined;
+    return e?.[1] ?? null;
+  }, HD);
+  expect(await coverage()).toBe(1); // server confirmed lunch only
+
   await page.context().setOffline(true);
-  // New pending dinner C (offline).
+  // New pending dinner C (offline), durably queued in the SDK's IndexedDB (not just React state).
   await page.getByTestId('meal-dinner').getByRole('button', { name: 'Choose recipe' }).click();
   await page.getByTestId('pick-row').filter({ hasText: C.name }).click();
   await page.getByTestId('add-to-slot').click();
   await expect(page.getByTestId('meal-dinner')).toContainText(C.name);
-  await evictCached(page, [{ collection: 'meals', id: `${HD}_lunch` }]);
-  await offlineReload(page);
-  await openPlan(page, HD);
+  await waitForQueuedWrites(page, 1);
+  await evictCached(page, [{ collection: 'meals', id: `${HD}_lunch` }]); // only lunch, verified gone
+  expect(await coverage()).toBe(1); // the confirmed expectation is retained
+
+  await offlineReload(page); // fresh document, same route and worker, still offline
+  // The app booted at the intended date (no second navigation).
+  await expect(page.getByRole('button', { name: /Wednesday 10 February 2027/ })).toHaveAttribute('aria-pressed', 'true');
   await mealsHydrated(page, HD);
   await expect(notSaved(page)).toBeVisible();
   await expect(page.getByRole('button', { name: 'Choose recipe' })).toHaveCount(0);
-  // After reconnecting, the day converges: lunch A and the pending dinner C.
+  await expect(page.getByTestId('meal-dinner')).toHaveCount(0); // the pending dinner doesn't stand in for the day
+
+  // Only now reconnect: the day converges on the same date, the pending dinner syncs once.
   await page.context().setOffline(false);
   await expect(page.getByTestId('meal-lunch')).toContainText(A.name, { timeout: 30_000 });
   await expect(page.getByTestId('meal-dinner')).toContainText(C.name);
+  await expect.poll(async () => (await serverCell(HD, 'dinner'))?.recipeId ?? null, { timeout: 30_000 }).toBe(C.recipeId);
+  expect((await serverCell(HD, 'lunch'))?.changeId).toBe('b2-a'); // lunch untouched
+  await waitSynced(page);
+  expect(await page.evaluate(() => (globalThis as unknown as { __mpDebug: { journal: { all(): unknown[] } } }).__mpDebug.journal.all().length)).toBe(0);
   await context.close();
 });
 
@@ -77,6 +98,8 @@ test('confirmed shopping state evicted while a different pending state exists: l
   await goTab(page, 'Shop');
   await expect(shopRow(page, 'Lime')).toContainText('1 remaining');
   await waitSynced(page);
+  await ensureOfflineReady(page);
+  await expect(shopRow(page, 'Lime')).toContainText('1 remaining');
   await page.context().setOffline(true);
   await shopRow(page, 'Chicken thighs').getByRole('checkbox').check(); // pending, different ID
   await expect(shopRow(page, 'Chicken thighs').getByRole('checkbox')).toBeChecked();
@@ -96,6 +119,8 @@ test('a confirmed manual extra evicted from the cache: list is not complete', as
   await goTab(page, 'Shop');
   await expect(shopRow(page, 'Bread')).toBeVisible();
   await waitSynced(page);
+  await ensureOfflineReady(page);
+  await expect(shopRow(page, 'Bread')).toBeVisible();
   await page.context().setOffline(true);
   await evictCached(page, [{ collection: 'shopExtras', id: 'xtra-cov' }]);
   await offlineReload(page);
@@ -112,6 +137,8 @@ test('legacy markers alone never certify a day; a warmed day with a pending edit
   await goTab(page, 'Shop');
   await expect(shopRow(page, 'Lime')).toBeVisible();
   await waitSynced(page);
+  await ensureOfflineReady(page); // before planting the legacy marker (a reload would remove it)
+  await expect(shopRow(page, 'Lime')).toBeVisible();
   await page.evaluate(() => {
     const k = Object.keys(localStorage).find((x) => x.endsWith(':coverage.v2:shared'))!.replace(/coverage\.v2:shared$/, 'knownDays');
     localStorage.setItem(k, JSON.stringify(['meals:2027-04-01', 'items:2027-04-01', 'extras:2027-04-01']));

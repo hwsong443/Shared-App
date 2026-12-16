@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { ALEX, OUTSIDER, SAM, env, goTab, offlineReload, reseed, signIn, signedInContext, waitSynced } from './helpers';
+import { ALEX, OUTSIDER, SAM, ensureOfflineReady, env, goTab, offlineReload, reseed, signIn, signedInContext, waitSynced } from './helpers';
 import { commit } from '../scripts/emulator-rest.mjs';
 
 const row = (page: Page, name: string) => page.getByTestId('shop-row').filter({ hasText: name });
@@ -66,6 +66,8 @@ test.describe('two phones', () => {
     await goTab(b.page, 'Shop');
     await expect(b.page.getByTestId('shop-row')).toHaveCount(6);
     await waitSynced(b.page);
+    await ensureOfflineReady(b.page);
+    await expect(b.page.getByTestId('shop-row')).toHaveCount(6);
 
     await b.context.setOffline(true);
     await row(b.page, 'Burrata').getByRole('checkbox').check();
