@@ -17,6 +17,7 @@ import { Shop } from './screens/Shop';
 import { Settings } from './screens/Settings';
 import { signOutSafely } from './screens/signOut';
 import { SyncBadge, ToastRegion } from './ui/components';
+import { GlassTabs } from './ui/GlassTabs';
 import { SlotMenuHost } from './screens/SlotActions';
 import { IconBag, IconBook, IconCalendar, IconHome } from './ui/icons';
 import { navPlacement, useLayout } from './ui/layout';
@@ -149,24 +150,7 @@ function Nav({ placement }: { placement: 'bottom' | 'rail-left' | 'rail-right' }
           <SyncBadge compact />
         </div>
       )}
-      <ul>
-        {TABS.map(({ id, label, href, Icon }) => (
-          <li key={id}>
-            <a
-              href={href}
-              className={`nav-item${active === id ? ' active' : ''}`}
-              aria-current={active === id ? 'page' : undefined}
-              onClick={(e) => {
-                e.preventDefault();
-                navigate(href);
-              }}
-            >
-              <Icon size={24} />
-              <span>{label}</span>
-            </a>
-          </li>
-        ))}
-      </ul>
+      <GlassTabs tabs={TABS} active={active} vertical={placement !== 'bottom'} onSelect={navigate} />
     </nav>
   );
 }

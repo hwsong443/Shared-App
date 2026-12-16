@@ -254,3 +254,32 @@ test('folding and unfolding leaves the app exactly window-sized, with nothing to
   }
   await context.close();
 });
+
+test('sliding along the glass tab bar selects the tab under the finger; a tap still selects one tab', async ({ browser }) => {
+  for (const vp of [{ width: 382, height: 580 }, { width: 402, height: 874 }, { width: 951, height: 585 }]) {
+    await reseed('a');
+    const context = await browser.newContext({ viewport: vp });
+    const page = await context.newPage();
+    await signIn(page, ALEX);
+    await expect(page.getByTestId('today')).toBeVisible();
+    const nav = page.getByRole('navigation', { name: 'Primary' });
+    const centre = async (name: string) => {
+      const b = (await nav.getByRole('link', { name }).boundingBox())!;
+      return { x: b.x + b.width / 2, y: b.y + b.height / 2 };
+    };
+    const from = await centre('Today');
+    const to = await centre('Plan');
+    await page.mouse.move(from.x, from.y);
+    await page.mouse.down();
+    await page.mouse.move(to.x, to.y, { steps: 8 });
+    await expect(nav.locator('.nav-item.under')).toHaveText('Plan');
+    await page.mouse.up();
+    await expect(page.getByTestId('plan')).toBeVisible();
+    await expect(nav.getByRole('link', { name: 'Plan' })).toHaveAttribute('aria-current', 'page');
+    await expect(nav.locator('.nav-item.under')).toHaveCount(0);
+    await nav.getByRole('link', { name: 'Shop' }).click();
+    await expect(page.getByTestId('shop')).toBeVisible();
+    await expect(nav.getByRole('link', { name: 'Shop' })).toHaveAttribute('aria-current', 'page');
+    await context.close();
+  }
+});
