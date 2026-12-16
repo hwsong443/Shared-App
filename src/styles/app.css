@@ -59,6 +59,22 @@ html {
   text-size-adjust: 100%;
   background: var(--canvas);
 }
+/* The page itself never scrolls: the body is pinned to the window and only the app's own panes
+   scroll. iOS can otherwise leave the whole app scrollable after the phone is folded or unfolded,
+   because it keeps the old screen's height for a while. */
+html,
+body {
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+body {
+  position: fixed;
+  inset: 0;
+}
+#root {
+  height: 100%;
+}
 /* No page zoom: the app is laid out for the screen it is on (double-tap zoom off here,
    pinch zoom off in index.html and main.tsx). Text inputs stay at 16px so iOS never zooms on focus. */
 html {
@@ -144,7 +160,7 @@ p {
 
 /* ---------- shell ---------- */
 .app {
-  height: var(--vh);
+  height: 100%;
   display: grid;
   overflow: hidden;
 }
