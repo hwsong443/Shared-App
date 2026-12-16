@@ -12,6 +12,14 @@ export default defineConfig({
       },
       {
         test: {
+          name: 'bench',
+          include: ['bench/**/*.bench.test.ts'],
+          environment: 'node',
+          testTimeout: 300_000,
+        },
+      },
+      {
+        test: {
           name: 'emulator',
           include: ['tests/rules/**/*.test.ts', 'tests/integration/**/*.test.ts'],
           environment: 'node',

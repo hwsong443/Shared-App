@@ -1,44 +1,45 @@
 /**
- * Manual backup and restore. Export pages through the server in checkpointed chunks;
- * import is a resumable two-phase job (scan → preview → confirmed write) that pauses
- * on quota exhaustion or critical usage and resumes later without duplicating data.
+ * Manual backup and restore.
+ *
+ * Export: a resumable job (src/domain/exportJob.ts) that stores pages under a job ID with a
+ * manifest, validates the assembled file before download and retires its checkpoint afterwards.
+ *
+ * Restore: preview reads the SERVER only; confirmed writes re-read and reclassify each bounded
+ * chunk inside a transaction (all reads before writes, no side effects in the retried callback),
+ * so records that appeared after the preview are kept, never overwritten. One job at a time;
+ * cancellable between chunks; checkpoints bound to account, household, file and schema.
  */
 import {
+  doc,
   documentId,
-  getDocs,
   getDocsFromCache,
   getDocsFromServer,
   limit,
   orderBy,
   query,
+  runTransaction,
+  serverTimestamp,
   startAfter,
   where,
-  writeBatch,
-  doc,
-  serverTimestamp,
   type CollectionReference,
   type FirestoreError,
   type QueryConstraint,
 } from 'firebase/firestore';
-import {
-  BACKUP_FORMAT,
-  BACKUP_SCHEMA,
-  classifyRecord,
-  fingerprint,
-  flattenBackup,
-  parseBackup,
-  type BackupFile,
-  type Collection,
-  type ImportConflict,
-} from '../domain/backup';
+import { BACKUP_SCHEMA, classifyRecord, fingerprint, flattenBackup, parseBackup, type BackupFile, type Collection, type ImportConflict } from '../domain/backup';
+import { EXPORT_ORDER, assemblePages, buildAndValidate, retire, runExport, type ExportManifest } from '../domain/exportJob';
+import { newId } from '../domain/recipe';
 import { toExtra, toHead, toItem, toMeal, toVersion } from './convert';
+import { getConfig } from '../firebase/app';
 import { kv } from './idb';
 import { HOUSEHOLD, paths } from './paths';
 import type { HouseholdStore } from './store';
 
-const PAGE = 500;
 const SCAN_CHUNK = 300;
-const WRITE_BATCH = 400;
+/** Records per transaction: well under the 500-write limit; each record costs one read too. */
+const WRITE_CHUNK = 100;
+/** Conservative per-run budgets so a large restore can't use up a free day on its own. */
+export const RUN_READ_BUDGET = 20_000;
+export const RUN_WRITE_BUDGET = 8_000;
 
 function collRef(store: HouseholdStore, c: Collection): CollectionReference {
   const db = store.db;
@@ -58,7 +59,6 @@ function collRef(store: HouseholdStore, c: Collection): CollectionReference {
   }
 }
 
-const EXPORT_ORDER: Collection[] = ['recipes', 'recipeVersions', 'favourites', 'meals', 'shopItems', 'shopExtras'];
 
 export interface JobProgress {
   phase: string;
@@ -68,9 +68,31 @@ export interface JobProgress {
 }
 
 export class PausedError extends Error {}
+export class JobBusyError extends Error {}
 
 function isQuota(e: unknown) {
   return (e as FirestoreError)?.code === 'resource-exhausted';
+}
+
+/** Test-only fault injection (demo/test builds read it; release builds never set it). */
+type Fault = { afterCommitBeforeCheckpoint?: boolean; holdChunkMs?: number; failNextCommit?: boolean; exportReadBudget?: number };
+const fault = (): Fault => (getConfig().mode === 'demo' ? ((globalThis as { __mpFault?: Fault }).__mpFault ?? {}) : {});
+
+// ---------- single running job (this tab and, where supported, other tabs) ----------
+let running = false;
+async function exclusive<T>(fn: () => Promise<T>): Promise<T> {
+  if (running) throw new JobBusyError('A backup or restore is already running.');
+  running = true;
+  try {
+    const locks = (navigator as Navigator & { locks?: { request: (n: string, o: { ifAvailable: boolean }, cb: (l: unknown) => Promise<T>) => Promise<T> } }).locks;
+    if (!locks) return await fn();
+    return await locks.request('meal-planner-backup-job', { ifAvailable: true }, async (lock) => {
+      if (!lock) throw new JobBusyError('A backup or restore is already running in another window.');
+      return fn();
+    });
+  } finally {
+    running = false;
+  }
 }
 
 function convert(c: Collection, id: string, d: Record<string, unknown>): Record<string, unknown> | null {
@@ -92,76 +114,62 @@ function convert(c: Collection, id: string, d: Record<string, unknown>): Record<
   }
 }
 
-/**
- * Exports every shared record. From the server it is resumable across quota resets
- * (pages are checkpointed in IndexedDB). A cache-only export is clearly marked partial.
- */
-export async function exportBackup(store: HouseholdStore, source: 'server' | 'cache', onProgress: (p: JobProgress) => void): Promise<BackupFile> {
-  const jobs = kv(`${store.uid}`);
-  const out: Record<Collection, Record<string, unknown>[]> = { recipes: [], recipeVersions: [], favourites: [], meals: [], shopItems: [], shopExtras: [] };
-  let total = 0;
-  if (source === 'cache') {
-    for (const c of EXPORT_ORDER) {
-      const snap = await getDocsFromCache(collRef(store, c));
-      snap.forEach((d) => {
-        const r = convert(c, d.id, d.data({ serverTimestamps: 'estimate' }));
-        if (r) out[c].push(r);
-      });
-      onProgress({ phase: 'Reading saved data', done: (total += snap.size), total: null, message: c });
-    }
-  } else {
-    const state = (await jobs.get<{ collection: number; lastId: string | null; pages: number }>('export')) ?? { collection: 0, lastId: null, pages: 0 };
-    for (let ci = 0; ci < EXPORT_ORDER.length; ci++) {
-      const c = EXPORT_ORDER[ci]!;
-      if (ci < state.collection) continue;
-      let lastId = ci === state.collection ? state.lastId : null;
-      for (;;) {
-        const cons: QueryConstraint[] = [orderBy(documentId()), limit(PAGE)];
-        if (lastId) cons.splice(1, 0, startAfter(lastId));
-        let snap;
-        try {
-          snap = await getDocsFromServer(query(collRef(store, c), ...cons));
-        } catch (e) {
-          if (isQuota(e)) throw new PausedError('Paused: the daily read quota is used up. Resume after it resets (midnight Pacific time).');
-          throw e;
-        }
-        const page = snap.docs.map((d) => convert(c, d.id, d.data())).filter((r): r is Record<string, unknown> => !!r);
-        await jobs.set(`export:${c}:${state.pages}`, page);
-        state.pages++;
-        lastId = snap.docs.at(-1)?.id ?? lastId;
-        await jobs.set('export', { collection: ci, lastId, pages: state.pages });
-        onProgress({ phase: 'Downloading', done: (total += snap.size), total: null, message: c });
-        if (snap.size < PAGE) break;
-      }
-      await jobs.set('export', { collection: ci + 1, lastId: null, pages: state.pages });
-    }
-    // Reassemble pages.
-    for (const c of EXPORT_ORDER) {
-      for (let i = 0; i < state.pages; i++) {
-        const page = await jobs.get<Record<string, unknown>[]>(`export:${c}:${i}`);
-        if (page) out[c].push(...page);
-      }
-    }
-    for (let i = 0; i < state.pages; i++) for (const c of EXPORT_ORDER) await jobs.del(`export:${c}:${i}`);
-    await jobs.del('export');
-  }
-  return {
-    format: BACKUP_FORMAT,
-    schemaVersion: BACKUP_SCHEMA,
-    exportedAtMs: Date.now(),
-    complete: source === 'server',
-    timeZone: store.household?.timeZone ?? 'Europe/London',
-    recipes: out.recipes as unknown as BackupFile['recipes'],
-    recipeVersions: out.recipeVersions as unknown as BackupFile['recipeVersions'],
-    favourites: out.favourites as unknown as BackupFile['favourites'],
-    meals: out.meals as unknown as BackupFile['meals'],
-    shopItems: out.shopItems as unknown as BackupFile['shopItems'],
-    shopExtras: out.shopExtras as unknown as BackupFile['shopExtras'],
-  };
+export interface ExportResult {
+  file: BackupFile;
+  /** Call after the download has been handed to the browser: retires and deletes the checkpoint. */
+  finish(): Promise<void>;
 }
 
-export async function clearExportCheckpoint(store: HouseholdStore) {
-  await kv(store.uid).del('export');
+/**
+ * Exports every shared record. From the server it is a resumable job; a cache-only export
+ * (offline) is clearly labelled partial and never checkpointed.
+ */
+export async function exportBackup(store: HouseholdStore, source: 'server' | 'cache', onProgress: (p: JobProgress) => void, opts: { restart?: boolean } = {}): Promise<ExportResult> {
+  return exclusive(async () => {
+    const timeZone = store.household?.timeZone ?? 'Europe/London';
+    if (source === 'cache') {
+      const data = Object.fromEntries(EXPORT_ORDER.map((c) => [c, [] as Record<string, unknown>[]])) as Record<Collection, Record<string, unknown>[]>;
+      let total = 0;
+      for (const c of EXPORT_ORDER) {
+        const snap = await getDocsFromCache(collRef(store, c));
+        snap.forEach((d) => {
+          const r = convert(c, d.id, d.data({ serverTimestamps: 'estimate' }));
+          if (r) data[c].push(r);
+        });
+        onProgress({ phase: 'Reading saved data', done: (total += snap.size), total: null, message: c });
+      }
+      return { file: buildAndValidate(data, { exportedAtMs: Date.now(), timeZone, complete: false }), finish: async () => {} };
+    }
+    const pages = kv(store.uid);
+    let m: ExportManifest;
+    try {
+      m = await runExport(
+        {
+          pages,
+          uid: store.uid,
+          household: HOUSEHOLD,
+          newJobId: newId,
+          now: Date.now,
+          readBudget: store.optionalPaused ? 0 : (fault().exportReadBudget ?? RUN_READ_BUDGET),
+          readPage: async (c, afterId, lim) => {
+            const cons: QueryConstraint[] = [orderBy(documentId()), limit(lim)];
+            if (afterId) cons.splice(1, 0, startAfter(afterId));
+            const snap = await getDocsFromServer(query(collRef(store, c), ...cons));
+            return snap.docs.map((d) => ({ id: d.id, data: d.data() }));
+          },
+          convert,
+          onProgress: (_p, records) => onProgress({ phase: 'Downloading', done: records, total: null, message: '' }),
+        },
+        opts,
+      );
+    } catch (e) {
+      if (isQuota(e)) throw new PausedError('Paused: the daily read quota is used up. Resume after it resets (midnight Pacific time).', { cause: e });
+      throw e;
+    }
+    onProgress({ phase: 'Checking the backup', done: 0, total: null, message: '' });
+    const file = buildAndValidate(await assemblePages(m, pages), { exportedAtMs: Date.now(), timeZone, complete: true });
+    return { file, finish: () => retire(m, pages) };
+  });
 }
 
 export interface ImportPreview {
@@ -174,14 +182,31 @@ export interface ImportPreview {
   complete: boolean;
 }
 
+export interface ImportReport {
+  added: number;
+  skipped: number;
+  conflicts: ImportConflict[];
+  cancelled: boolean;
+}
+
 interface ImportJob {
+  v: 2;
+  /** Binding: a checkpoint is only ever resumed for the same account, household, file and schema. */
+  uid: string;
+  household: string;
   fingerprint: string;
+  schema: number;
   scanned: number;
   addIdx: number[];
   skip: number;
   conflicts: ImportConflict[];
   counts: ImportPreview['counts'];
+  /** Index into addIdx of the next record to write (advances only after a confirmed commit). */
   written: number;
+  added: number;
+  writeSkipped: number;
+  writeConflicts: ImportConflict[];
+  blockedVersions: string[];
   phase: 'scan' | 'ready' | 'write' | 'done';
 }
 
@@ -222,6 +247,15 @@ function toWrite(c: Collection, r: Record<string, unknown>, uid: string): { data
 
 const docPath = (c: Collection, id: string) => `households/${HOUSEHOLD}/${c}/${id}`;
 
+/** Which version a dependent record needs (heads and meals pin a version). */
+function versionDependency(c: Collection, r: Record<string, unknown>): string | null {
+  if (c === 'recipes') return String(r.currentVersionId);
+  if (c === 'meals') return typeof r.versionId === 'string' ? r.versionId : null;
+  return null;
+}
+
+export class CheckpointError extends Error {}
+
 export class ImportRunner {
   private readonly store: HouseholdStore;
   private readonly backup: BackupFile;
@@ -229,6 +263,8 @@ export class ImportRunner {
   private readonly fp: string;
   private readonly jobs;
   private job: ImportJob | null = null;
+  private cancelRequested = false;
+  private active: Promise<unknown> | null = null;
 
   private constructor(store: HouseholdStore, backup: BackupFile, text: string) {
     this.store = store;
@@ -246,115 +282,210 @@ export class ImportRunner {
   get total() {
     return this.records.length;
   }
-
   get isCompleteBackup() {
     return this.backup.complete;
+  }
+  get busy() {
+    return this.active !== null;
+  }
+
+  private matches(j: unknown): j is ImportJob {
+    const x = j as ImportJob | undefined;
+    return !!x && x.v === 2 && x.uid === this.store.uid && x.household === HOUSEHOLD && x.fingerprint === this.fp && x.schema === BACKUP_SCHEMA;
+  }
+
+  private fresh(): ImportJob {
+    return { v: 2, uid: this.store.uid, household: HOUSEHOLD, fingerprint: this.fp, schema: BACKUP_SCHEMA, scanned: 0, addIdx: [], skip: 0, conflicts: [], counts: emptyCounts(), written: 0, added: 0, writeSkipped: 0, writeConflicts: [], blockedVersions: [], phase: 'scan' };
   }
 
   private async load(): Promise<ImportJob> {
     if (this.job) return this.job;
     const saved = await this.jobs.get<ImportJob>('import');
-    // Resume only an interrupted scan or write. A finished preview is recomputed, because the
-    // household may have changed since it was taken.
-    this.job =
-      saved && saved.fingerprint === this.fp && (saved.phase === 'write' || (saved.phase === 'scan' && saved.scanned > 0))
-        ? saved
-        : { fingerprint: this.fp, scanned: 0, addIdx: [], skip: 0, conflicts: [], counts: emptyCounts(), written: 0, phase: 'scan' };
+    // Resume only an interrupted scan or write of THIS file for THIS account/household/schema.
+    // A finished preview is recomputed, because the household may have changed since.
+    this.job = this.matches(saved) && (saved.phase === 'write' || (saved.phase === 'scan' && saved.scanned > 0)) ? saved : this.fresh();
     return this.job;
   }
 
   private async save() {
-    if (this.job) await this.jobs.set('import', this.job);
+    if (!this.job) return;
+    try {
+      await this.jobs.set('import', this.job);
+    } catch (e) {
+      throw new CheckpointError('Couldn’t save restore progress on this device, so it stopped. Nothing after the last confirmed step was written.', { cause: e });
+    }
   }
 
   async resumable(): Promise<boolean> {
     const saved = await this.jobs.get<ImportJob>('import');
-    return !!saved && saved.fingerprint === this.fp && saved.phase !== 'done';
+    return this.matches(saved) && saved.phase === 'write';
   }
 
-  /** Phase 1: look up which records already exist (chunked, checkpointed). */
+  private requireOnline() {
+    if (this.store.isOffline() || !navigator.onLine) throw new PausedError('Restoring needs a connection. Nothing was changed.');
+  }
+
+  /** Phase 1 (server only): look up which records already exist. Checkpointed in chunks. */
   async scan(onProgress: (p: JobProgress) => void): Promise<ImportPreview> {
-    const job = await this.load();
-    while (job.phase === 'scan' && job.scanned < this.records.length) {
-      if (this.store.optionalPaused) throw new PausedError('Paused: Firestore usage is near the daily limit. Resume later.');
-      const chunk = this.records.slice(job.scanned, job.scanned + SCAN_CHUNK);
-      const byColl = new Map<Collection, string[]>();
-      chunk.forEach((r) => byColl.set(r.collection, [...(byColl.get(r.collection) ?? []), r.id]));
-      const existing = new Map<string, Record<string, unknown>>();
-      try {
-        for (const [c, ids] of byColl) {
-          for (let i = 0; i < ids.length; i += 30) {
-            const snap = await getDocs(query(collRef(this.store, c), where(documentId(), 'in', ids.slice(i, i + 30))));
-            snap.forEach((d) => existing.set(`${c}/${d.id}`, d.data()));
-          }
+    return this.run(async () => {
+      this.requireOnline();
+      const job = await this.load();
+      let reads = 0;
+      while (job.phase === 'scan' && job.scanned < this.records.length) {
+        if (this.cancelRequested) throw new PausedError('Preview cancelled.');
+        if (this.store.optionalPaused || reads + SCAN_CHUNK > RUN_READ_BUDGET) {
+          await this.save();
+          throw new PausedError('Paused to leave the daily free quota for everyday use. Resume later; nothing was changed.');
         }
-      } catch (e) {
+        const chunk = this.records.slice(job.scanned, job.scanned + SCAN_CHUNK);
+        const byColl = new Map<Collection, string[]>();
+        chunk.forEach((r) => byColl.set(r.collection, [...(byColl.get(r.collection) ?? []), r.id]));
+        const existing = new Map<string, Record<string, unknown>>();
+        try {
+          for (const [c, ids] of byColl) {
+            for (let i = 0; i < ids.length; i += 30) {
+              const snap = await getDocsFromServer(query(collRef(this.store, c), where(documentId(), 'in', ids.slice(i, i + 30))));
+              reads += Math.max(1, snap.size);
+              snap.forEach((d) => existing.set(`${c}/${d.id}`, d.data()));
+            }
+          }
+        } catch (e) {
+          await this.save();
+          if (isQuota(e)) throw new PausedError('Paused: the daily read quota is used up. Resume after it resets (midnight Pacific time).', { cause: e });
+          throw e;
+        }
+        chunk.forEach((r, i) => {
+          const kind = classifyRecord(r.collection, r.data, existing.get(`${r.collection}/${r.id}`));
+          job.counts[r.collection][kind]++;
+          if (kind === 'add') job.addIdx.push(job.scanned + i);
+          else if (kind === 'skip') job.skip++;
+          else job.conflicts.push({ collection: r.collection, id: r.id, reason: 'A different version already exists; the current one is kept.' });
+        });
+        job.scanned += chunk.length;
         await this.save();
-        if (isQuota(e)) throw new PausedError('Paused: the daily read quota is used up. Resume after it resets (midnight Pacific time).');
-        throw e;
+        onProgress({ phase: 'Checking existing data', done: job.scanned, total: this.records.length, message: '' });
       }
-      chunk.forEach((r, i) => {
-        const kind = classifyRecord(r.collection, r.data, existing.get(`${r.collection}/${r.id}`));
-        job.counts[r.collection][kind === 'add' ? 'add' : kind === 'skip' ? 'skip' : 'conflict']++;
-        if (kind === 'add') job.addIdx.push(job.scanned + i);
-        else if (kind === 'skip') job.skip++;
-        else job.conflicts.push({ collection: r.collection, id: r.id, reason: 'A different version already exists; the current one is kept.' });
-      });
-      job.scanned += chunk.length;
-      await this.save();
-      onProgress({ phase: 'Checking existing data', done: job.scanned, total: this.records.length, message: '' });
-    }
-    if (job.phase === 'scan') {
-      job.phase = 'ready';
-      await this.save();
-    }
-    return {
-      fingerprint: this.fp,
-      total: this.records.length,
-      add: job.addIdx.length,
-      skip: job.skip,
-      conflicts: job.conflicts,
-      counts: job.counts,
-      complete: this.backup.complete,
-    };
+      if (job.phase === 'scan') {
+        job.phase = 'ready';
+        await this.save();
+      }
+      return { fingerprint: this.fp, total: this.records.length, add: job.addIdx.length, skip: job.skip, conflicts: job.conflicts, counts: job.counts, complete: this.backup.complete };
+    });
   }
 
-  /** Phase 2 (after confirmation): writes additions in batches, checkpointing each batch. */
-  async write(onProgress: (p: JobProgress) => void): Promise<number> {
-    const job = await this.load();
-    if (job.phase === 'scan') throw new Error('Preview the import first.');
-    job.phase = 'write';
-    while (job.written < job.addIdx.length) {
-      if (this.store.optionalPaused) {
+  /**
+   * Phase 2 (after confirmation): for each bounded chunk, a transaction re-reads every target,
+   * reclassifies against the CURRENT server state and adds only what is still absent. Progress
+   * advances only after a confirmed commit; a crash between commit and checkpoint is harmless
+   * because the next pass reclassifies those records as identical.
+   */
+  async write(onProgress: (p: JobProgress) => void): Promise<ImportReport> {
+    return this.run(async () => {
+      this.requireOnline();
+      const job = await this.load();
+      if (job.phase === 'scan') throw new Error('Preview the restore first.');
+      job.phase = 'write';
+      // Versions already known to conflict (from the preview) block the heads and meals that pin them.
+      const blocked = new Set([...job.blockedVersions, ...job.conflicts.filter((c) => c.collection === 'recipeVersions').map((c) => c.id)]);
+      let writes = 0;
+      while (job.written < job.addIdx.length) {
+        if (this.cancelRequested) {
+          await this.save();
+          return { added: job.added, skipped: job.skip + job.writeSkipped, conflicts: [...job.conflicts, ...job.writeConflicts], cancelled: true };
+        }
+        this.requireOnline();
+        if (this.store.optionalPaused || writes + WRITE_CHUNK > RUN_WRITE_BUDGET) {
+          await this.save();
+          throw new PausedError('Paused to leave the daily free quota for everyday use. Resume later; nothing will be duplicated.');
+        }
+        const slice = job.addIdx.slice(job.written, job.written + WRITE_CHUNK).map((i) => this.records[i]!);
+        const uid = this.store.uid;
+        const db = this.store.db;
+        let outcome: { added: number; skipped: number; conflicts: ImportConflict[]; newlyBlocked: string[] };
+        try {
+          if (fault().failNextCommit) {
+            (globalThis as { __mpFault?: Fault }).__mpFault = { ...fault(), failNextCommit: false };
+            throw new Error('Simulated commit failure');
+          }
+          outcome = await runTransaction(db, async (tx) => {
+            // All reads first; the callback may be retried, so it has no side effects outside its return value.
+            const current = await Promise.all(slice.map((r) => tx.get(doc(db, docPath(r.collection, r.id)))));
+            const res = { added: 0, skipped: 0, conflicts: [] as ImportConflict[], newlyBlocked: [] as string[] };
+            const blockedHere = new Set(blocked);
+            slice.forEach((r, i) => {
+              const snap = current[i]!;
+              const dep = versionDependency(r.collection, r.data);
+              if (dep && blockedHere.has(dep)) {
+                res.conflicts.push({ collection: r.collection, id: r.id, reason: `Not restored: it uses recipe version ${dep}, which conflicts with a different version already here.` });
+                return;
+              }
+              const kind = classifyRecord(r.collection, r.data, snap.exists() ? snap.data() : undefined);
+              if (kind === 'skip') res.skipped++;
+              else if (kind === 'conflict') {
+                res.conflicts.push({ collection: r.collection, id: r.id, reason: 'Changed since the preview; the current one is kept.' });
+                if (r.collection === 'recipeVersions') {
+                  blockedHere.add(r.id);
+                  res.newlyBlocked.push(r.id);
+                }
+              } else {
+                const { data, stamp } = toWrite(r.collection, r.data, uid);
+                for (const f of stamp) data[f] = serverTimestamp();
+                tx.set(doc(db, docPath(r.collection, r.id)), data);
+                res.added++;
+              }
+            });
+            return res;
+          });
+        } catch (e) {
+          await this.save();
+          if (isQuota(e)) throw new PausedError('Paused: the daily write quota is used up. Resume after it resets; nothing will be duplicated.', { cause: e });
+          throw new Error(`Restore stopped: ${(e as Error).message}. Everything confirmed so far is kept; you can resume.`, { cause: e });
+        }
+        if (fault().holdChunkMs) await new Promise((r) => setTimeout(r, fault().holdChunkMs));
+        if (fault().afterCommitBeforeCheckpoint) {
+          (globalThis as { __mpFault?: Fault }).__mpFault = { ...fault(), afterCommitBeforeCheckpoint: false };
+          throw new Error('Simulated crash after commit, before checkpoint');
+        }
+        writes += slice.length;
+        job.added += outcome.added;
+        job.writeSkipped += outcome.skipped;
+        job.writeConflicts.push(...outcome.conflicts);
+        outcome.newlyBlocked.forEach((v) => blocked.add(v));
+        job.blockedVersions = [...blocked];
+        job.written += slice.length;
         await this.save();
-        throw new PausedError('Paused: Firestore usage is near the daily limit. Resume later; nothing will be duplicated.');
+        onProgress({ phase: 'Restoring', done: job.written, total: job.addIdx.length, message: '' });
       }
-      const slice = job.addIdx.slice(job.written, job.written + WRITE_BATCH);
-      const batch = writeBatch(this.store.db);
-      for (const idx of slice) {
-        const r = this.records[idx]!;
-        const { data, stamp } = toWrite(r.collection, r.data, this.store.uid);
-        for (const f of stamp) data[f] = serverTimestamp();
-        batch.set(doc(this.store.db, docPath(r.collection, r.id)), data);
-      }
-      try {
-        await batch.commit();
-      } catch (e) {
-        await this.save();
-        if (isQuota(e)) throw new PausedError('Paused: the daily write quota is used up. Resume after it resets; nothing will be duplicated.');
-        throw new Error(`Import stopped: ${(e as FirestoreError).message}. Completed work is kept; you can resume.`, { cause: e });
-      }
-      job.written += slice.length;
-      await this.save();
-      onProgress({ phase: 'Importing', done: job.written, total: job.addIdx.length, message: '' });
-    }
-    job.phase = 'done';
-    await this.jobs.del('import');
-    return job.written;
+      job.phase = 'done';
+      const report = { added: job.added, skipped: job.skip + job.writeSkipped, conflicts: [...job.conflicts, ...job.writeConflicts], cancelled: false };
+      await this.jobs.del('import');
+      return report;
+    });
   }
 
-  async cancel() {
+  /** Stops before the next chunk and waits for in-flight work; already-committed records stay. */
+  async cancel(): Promise<void> {
+    this.cancelRequested = true;
+    if (this.active) await this.active.catch(() => undefined);
+  }
+
+  /** Forgets this file's checkpoint (only when no writer is running). */
+  async discard(): Promise<void> {
+    await this.cancel();
     await this.jobs.del('import');
+    this.job = null;
+  }
+
+  private async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.active) throw new JobBusyError('This restore is already running.');
+    this.cancelRequested = false;
+    const p = exclusive(fn);
+    this.active = p;
+    try {
+      return await p;
+    } finally {
+      this.active = null;
+    }
   }
 }
 

@@ -239,6 +239,24 @@ describe('shopping state', () => {
     await assertFails(setDoc(doc(as(A), `${H}/shopItems/2026-12-16~x`), item(A, { id: '2026-12-16~x' })));
     await assertFails(deleteDoc(doc(as(A), `${H}/shopItems/2026-12-15~basil%7Cu%3Abunch`)));
   });
+  it('F05: sparse first writes from two phones both survive; present values are still validated', async () => {
+    const id = '2026-12-15~chicken%7Cmass';
+    const ident = { id, dateKey: '2026-12-15', key: 'chicken|mass' };
+    await assertSucceeds(setDoc(doc(as(A), `${H}/shopItems/${id}`), { ...ident, purchased: '500', updatedBy: A, updatedAt: serverTimestamp() }, { merge: true }));
+    await assertSucceeds(setDoc(doc(as(B), `${H}/shopItems/${id}`), { ...ident, adjust: '100', updatedBy: B, updatedAt: serverTimestamp() }, { merge: true }));
+    let data: Record<string, unknown> | undefined;
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      data = (await getDoc(doc(ctx.firestore() as unknown as Firestore, `${H}/shopItems/${id}`))).data();
+    });
+    if (data?.purchased !== '500' || data?.adjust !== '100') throw new Error(`lost a concurrent field: ${JSON.stringify(data)}`);
+    // Explicit resets are allowed; invalid present values and missing identity are not.
+    await assertSucceeds(setDoc(doc(as(A), `${H}/shopItems/${id}`), { ...ident, purchased: null, excluded: false, updatedBy: A, updatedAt: serverTimestamp() }, { merge: true }));
+    await assertFails(setDoc(doc(as(A), `${H}/shopItems/2026-12-15~x`), { id: '2026-12-15~x', dateKey: '2026-12-15', key: 'x|mass', checked: 'yes', updatedBy: A, updatedAt: serverTimestamp() }));
+    await assertFails(setDoc(doc(as(A), `${H}/shopItems/2026-12-15~y`), { id: '2026-12-15~y', dateKey: '2026-12-15', key: 'y|mass', adjust: '1.5', updatedBy: A, updatedAt: serverTimestamp() }));
+    await assertFails(setDoc(doc(as(A), `${H}/shopItems/2026-12-15~z`), { id: '2026-12-15~z', key: 'z|mass', purchased: '1', updatedBy: A, updatedAt: serverTimestamp() }));
+    await assertFails(setDoc(doc(as(C), `${H}/shopItems/${id}`), { ...ident, purchased: '1', updatedBy: C, updatedAt: serverTimestamp() }, { merge: true }));
+  });
+
   it('extras: create, edit, soft delete; immutable creator', async () => {
     const e = { id: 'e1', dateKey: '2026-12-15', name: 'Washing-up liquid', qty: '1', unit: '', text: null, purchased: false, deleted: false, createdAt: serverTimestamp(), createdBy: A, updatedBy: A, updatedAt: serverTimestamp() };
     await assertSucceeds(setDoc(doc(as(A), `${H}/shopExtras/e1`), e));

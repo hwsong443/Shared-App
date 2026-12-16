@@ -196,7 +196,13 @@ export function parseBackup(text: string): BackupFile {
     if (!v || v.recipeId !== h.id) fail(`recipes ${h.id}`, 'current version missing from backup');
   }
   for (const v of b.recipeVersions) if (!heads.has(v.recipeId)) fail(`recipeVersions ${v.id}`, 'recipe missing from backup');
-  for (const f of b.favourites) if (!heads.has(f.recipeId)) fail(`favourites ${f.recipeId}`, 'recipe missing from backup');
+  const favs = new Set<string>();
+  for (const f of b.favourites) {
+    // A favourite is one document per recipe: a duplicate (even with the same value) is ambiguous.
+    if (favs.has(f.recipeId)) fail('favourites', `duplicate id ${f.recipeId}`);
+    favs.add(f.recipeId);
+    if (!heads.has(f.recipeId)) fail(`favourites ${f.recipeId}`, 'recipe missing from backup');
+  }
   const mealIds = new Set<string>();
   for (const m of b.meals) {
     if (mealIds.has(m.id)) fail('meals', `duplicate id ${m.id}`);

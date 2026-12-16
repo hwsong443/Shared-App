@@ -373,7 +373,7 @@ test.describe('recovery', () => {
     await page.getByTestId('import-file').setInputFiles(path!);
     await expect(page.getByTestId('import-preview')).toContainText('already present');
     await page.getByTestId('confirm-import').click();
-    await expect(page.getByTestId('backup-message')).toContainText('Imported');
+    await expect(page.getByTestId('backup-message')).toContainText('Restore finished');
 
     // Malformed input.
     await page.getByTestId('import-file').setInputFiles({ name: 'bad.json', mimeType: 'application/json', buffer: Buffer.from('{"format":"meal-planner-backup","schemaVersion":1,"recipes":[{"id":"../../x"}]}') });

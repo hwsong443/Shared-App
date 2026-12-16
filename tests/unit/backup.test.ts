@@ -40,6 +40,8 @@ describe('backup format', () => {
     ['unknown unit', JSON.stringify({ ...good(), recipeVersions: [{ ...version, ingredients: [{ ...version.ingredients[0], unit: 'furlong' }] }] })],
     ['servings out of bounds', JSON.stringify({ ...good(), recipes: [{ ...head, servings: 0 }] })],
     ['duplicate ids', JSON.stringify({ ...good(), recipeVersions: [version, version] })],
+    ['F16 duplicate favourites with opposite values', JSON.stringify({ ...good(), favourites: [{ recipeId: 'r1', favourite: true }, { recipeId: 'r1', favourite: false }] })],
+    ['F16 identical duplicate favourites', JSON.stringify({ ...good(), favourites: [{ recipeId: 'r1', favourite: true }, { recipeId: 'r1', favourite: true }] })],
   ])('rejects %s', (_name, text) => {
     expect(() => parseBackup(text)).toThrow(BackupError);
   });

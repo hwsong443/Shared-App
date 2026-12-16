@@ -10,6 +10,7 @@ import { navigate } from '../ui/router';
 import { SlotMenu, openPinned } from './SlotActions';
 
 export function DayMeals({ view, cornerOpens = false }: { view: DayView; cornerOpens?: boolean }) {
+  const store = useStore();
   const [menu, setMenu] = useState<Slot | null>(null);
   const card = (s: SlotView) => (
     <MealCard
@@ -19,6 +20,7 @@ export function DayMeals({ view, cornerOpens = false }: { view: DayView; cornerO
       minutes={s.version?.minutes}
       servings={s.meal?.servings ?? undefined}
       status={s.status}
+      onRetry={s.meal?.versionId ? () => store.retryVersions([s.meal!.versionId!]) : undefined}
       onOpen={() => openPinned(s)}
       onChoose={() => navigate(`/plan/choose/${s.slot}`)}
       onMenu={s.meal ? () => (cornerOpens ? openPinned(s) : setMenu(s.slot)) : undefined}

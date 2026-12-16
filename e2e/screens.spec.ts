@@ -145,3 +145,53 @@ test('touch targets are at least 44px and Save stays reachable with the keyboard
   await expect(page.getByTestId('save-recipe')).toBeInViewport();
   await context.close();
 });
+
+test.describe('F15 single status and toast placement', () => {
+  test('folded portrait Shop shows one sync status (the rail control, which still opens Settings)', async ({ browser }) => {
+    await reseed('a');
+    const context = await browser.newContext({ viewport: { width: 382, height: 580 } });
+    const page = await context.newPage();
+    await signIn(page, ALEX);
+    await goTab(page, 'Shop');
+    await expect(page.getByTestId('shop')).toBeVisible();
+    await expect(page.getByTestId('sync-badge')).toHaveCount(1);
+    await expect(page.getByText('Synced', { exact: true })).toHaveCount(1);
+    await page.getByTestId('sync-badge').click();
+    await expect(page).toHaveURL(/\/settings/);
+    await context.close();
+  });
+
+  for (const vp of [
+    { name: 'folded landscape (left rail)', width: 594, height: 368 },
+    { name: 'folded portrait (right rail)', width: 382, height: 580 },
+    { name: 'expanded (right rail)', width: 951, height: 585 },
+  ]) {
+    test(`Undo toast clears the rail and both Shop and Undo take taps at their centres — ${vp.name}`, async ({ browser }) => {
+      await reseed('a');
+      const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
+      const page = await context.newPage();
+      await signIn(page, ALEX);
+      await goTab(page, 'Plan');
+      await page.getByTestId('meal-lunch').getByRole('button', { name: /options/ }).click();
+      await page.getByRole('button', { name: /Remove from lunch/ }).click();
+      const toast = page.getByTestId('toast');
+      await expect(toast).toBeVisible();
+      const nav = page.getByRole('navigation', { name: 'Primary' });
+      const [t, n] = [(await toast.boundingBox())!, (await nav.boundingBox())!];
+      const overlaps = t.x < n.x + n.width && n.x < t.x + t.width && t.y < n.y + n.height && n.y < t.y + t.height;
+      expect(overlaps, 'toast overlaps the navigation rail').toBe(false);
+      // Hit-testing at the actual centres: the element there must be the control itself.
+      const hit = async (loc: ReturnType<Page['getByRole']>) => {
+        const b = (await loc.boundingBox())!;
+        return page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.closest('a,button')?.textContent?.trim() ?? null, { x: b.x + b.width / 2, y: b.y + b.height / 2 });
+      };
+      expect(await hit(page.getByRole('button', { name: 'Undo' }))).toBe('Undo');
+      expect(await hit(nav.getByRole('link', { name: 'Shop' }))).toContain('Shop');
+      await page.getByRole('button', { name: 'Undo' }).click();
+      await expect(page.getByTestId('meal-lunch')).toContainText('Burrata toast');
+      await nav.getByRole('link', { name: 'Shop' }).click();
+      await expect(page.getByTestId('shop')).toBeVisible();
+      await context.close();
+    });
+  }
+});

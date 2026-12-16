@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { saveRecipe } from '../data/actions';
-import { useStore } from '../data/context';
+import { useStore, useUi } from '../data/context';
 import { local, userKey } from '../data/localStore';
 import { draftFromVersion, draftsEqual, emptyDraft, hasErrors, moveItem, newId, validateDraft, type DraftErrors, type RecipeDraft } from '../domain/recipe';
 import type { IngredientRow, RecipeHead } from '../domain/types';
@@ -10,7 +10,7 @@ import { Dialog, Meta, PageTitle, Stepper } from '../ui/components';
 import { markDirty } from '../ui/dirty';
 import { IconCheck, IconChevronDown, IconChevronUp, IconGrip, IconMinusCircle, IconPencil, IconPlus } from '../ui/icons';
 import { useLayout } from '../ui/layout';
-import { addNavigationGuard, navigate, useLocation } from '../ui/router';
+import { addNavigationGuard, addPopObserver, navigate, useLocation } from '../ui/router';
 
 interface StoredDraft {
   draft: RecipeDraft;
@@ -104,18 +104,39 @@ function EditorForm({
     }
   }, [tab]);
 
-  // Durable recovery draft: survives reloads, rotation and app switching.
+  // Durable recovery draft: survives reloads, rotation, app switching and browser Back.
+  // `latest` always holds the newest values, so a flush never writes a stale closure; `finished`
+  // is set by save/discard so a delayed or unmount flush can't resurrect a draft afterwards.
+  const latest = useRef({ draft, dirty, base });
+  latest.current = { draft, dirty, base };
+  const finished = useRef(false);
+  const flush = useCallback(() => {
+    if (finished.current) return;
+    const { draft: d, dirty: isDirty, base: b } = latest.current;
+    try {
+      if (isDirty) local.setJSON(draftKey, { draft: d, baseChangeId: b, savedAtMs: Date.now() } satisfies StoredDraft);
+      else local.remove(draftKey);
+    } catch {
+      /* storage unavailable: the in-memory draft and the leave prompt still protect it */
+    }
+  }, [draftKey]);
   useEffect(() => {
     markDirty(draftKey, dirty);
-    const t = setTimeout(() => {
-      if (dirty) local.setJSON(draftKey, { draft, baseChangeId: base, savedAtMs: Date.now() } satisfies StoredDraft);
-      else local.remove(draftKey);
-    }, 300);
+    const t = setTimeout(flush, 300);
     return () => clearTimeout(t);
-  }, [draft, dirty, draftKey, base]);
-  useEffect(() => () => void markDirty(draftKey, false), [draftKey]);
+  }, [draft, dirty, draftKey, base, flush]);
+  useEffect(
+    () => () => {
+      flush(); // leaving within the 300 ms delay (Back, swipe-back, route change) keeps the latest text
+      markDirty(draftKey, false);
+    },
+    [draftKey, flush],
+  );
 
-  // Warn before leaving with unsaved changes (in-app navigation + tab close).
+  // Warn before leaving with unsaved changes (in-app navigation + tab close). Browser Back/Forward
+  // and iOS swipe-back can't be vetoed reliably, so those keep a recoverable draft and offer a way back.
+  const { showToast } = useUi();
+  const editorPath = useRef(location.pathname + location.search);
   const dirtyRef = useRef(dirty);
   dirtyRef.current = dirty;
   useEffect(() => {
@@ -125,19 +146,36 @@ function EditorForm({
       return false;
     });
     const onUnload = (e: BeforeUnloadEvent) => {
+      flush();
       if (dirtyRef.current && !saving.current) e.preventDefault();
     };
+    const onHide = () => {
+      if (document.visibilityState === 'hidden') flush();
+    };
+    const onPop = () => {
+      if (!dirtyRef.current || saving.current || finished.current) return;
+      flush();
+      const back = editorPath.current;
+      showToast('Your unsaved recipe changes were kept as a draft.', undefined, { label: 'Return to draft', run: () => navigate(back) });
+    };
     window.addEventListener('beforeunload', onUnload);
+    window.addEventListener('pagehide', flush);
+    document.addEventListener('visibilitychange', onHide);
+    const offPop = addPopObserver(onPop); // runs before the router re-renders and unmounts the editor
     return () => {
       off();
       window.removeEventListener('beforeunload', onUnload);
+      window.removeEventListener('pagehide', flush);
+      document.removeEventListener('visibilitychange', onHide);
+      offPop();
     };
-  }, []);
+  }, [flush, showToast]);
 
   const update = useCallback((fn: (d: RecipeDraft) => RecipeDraft) => setDraft((d) => fn(d)), []);
   const setRow = (id: string, patch: Partial<IngredientRow>) => update((d) => ({ ...d, ingredients: d.ingredients.map((r) => (r.id === id ? { ...r, ...patch } : r)) }));
 
   const discard = (to: string) => {
+    finished.current = true;
     local.remove(draftKey);
     markDirty(draftKey, false);
     saving.current = true;
@@ -161,6 +199,7 @@ function EditorForm({
       return;
     }
     saving.current = true;
+    finished.current = true;
     const baseHead = mode === 'copy' || !current ? null : current;
     const res = saveRecipe(store, draft, baseHead, { asCopy: mode === 'copy' });
     if (recoverId) store.discard(recoverId);

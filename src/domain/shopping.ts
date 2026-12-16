@@ -6,7 +6,7 @@
  * manual extras) — never a copied ingredient list.
  */
 import { Rational, parseCanonical, parseQuantity } from './rational';
-import type { Extra, IngredientRow, ItemState, Slot } from './types';
+import type { Extra, IngredientRow, ItemState, RecipeVersion, Slot } from './types';
 import { dimensionKey, formatAmount, formatRecipeAmount, normaliseName, tidyLabel, toBase } from './units';
 
 export interface PlannedMealInput {
@@ -134,8 +134,21 @@ function emptyState(key: string): Pick<ItemState, 'purchased' | 'checked' | 'adj
   return { key, purchased: null, checked: false, adjust: null, excluded: false };
 }
 
+/** Composes the immutable requirements with the day's purchases, exclusions, adjustments and extras. */
 export function buildDayShopping(
   meals: readonly PlannedMealInput[],
+  states: readonly Pick<ItemState, 'key' | 'purchased' | 'checked' | 'adjust' | 'excluded'>[],
+  extras: readonly Extra[],
+): DayShopping {
+  return applyDayState(computeRequirements(meals), states, extras);
+}
+
+/**
+ * Applies the mutable day state to precomputed requirements. Requirements depend only on the
+ * planned meals (versions and servings), so callers may cache them across ticks.
+ */
+export function applyDayState(
+  requirements: readonly Requirement[],
   states: readonly Pick<ItemState, 'key' | 'purchased' | 'checked' | 'adjust' | 'excluded'>[],
   extras: readonly Extra[],
 ): DayShopping {
@@ -143,7 +156,7 @@ export function buildDayShopping(
   const rows: ShoppingRow[] = [];
   const excludedRows: GeneratedRow[] = [];
 
-  for (const acc of computeRequirements(meals)) {
+  for (const acc of requirements) {
     const st = stateByKey.get(acc.key) ?? emptyState(acc.key);
     const row = toGeneratedRow(acc, st);
     if (row.excluded) excludedRows.push(row);
@@ -248,4 +261,37 @@ export function rowInputUnit(dimKey: string): string {
   if (dimKey === 'mass') return 'g';
   if (dimKey === 'volume') return 'ml';
   return dimKey.startsWith('u:') ? dimKey.slice(2) : '';
+}
+
+export type Requirement = Acc;
+
+export type RequirementChange =
+  | { kind: 'renamed'; to: string }
+  | { kind: 'add'; key: string; label: string; to: Requirement }
+  | { kind: 'remove'; key: string; label: string; from: Requirement }
+  | { kind: 'change'; key: string; label: string; from: Requirement; to: Requirement };
+
+/**
+ * F14: differences between two versions' shopping requirements at the same planned servings,
+ * compared on exact domain values (rationals in base units and descriptive texts), never on
+ * rounded display strings. Equivalent units (1 kg vs 1000 g) are equal.
+ */
+export function requirementDiff(oldV: RecipeVersion, newV: RecipeVersion, servings: number): RequirementChange[] {
+  const req = (v: RecipeVersion) =>
+    new Map(computeRequirements([{ slot: 'lunch', recipeId: v.recipeId, recipeName: v.name, plannedServings: servings, baseServings: v.servings, ingredients: v.ingredients }]).map((a) => [a.key, a]));
+  const a = req(oldV);
+  const b = req(newV);
+  const out: RequirementChange[] = [];
+  if (oldV.name !== newV.name) out.push({ kind: 'renamed', to: newV.name });
+  const sameTexts = (x: string[], y: string[]) => x.length === y.length && [...x].sort().join('\u0000') === [...y].sort().join('\u0000');
+  for (const [k, nb] of b) {
+    const na = a.get(k);
+    if (!na) out.push({ kind: 'add', key: k, label: nb.label, to: nb });
+    else {
+      const totalsDiffer = (na.total === null) !== (nb.total === null) || (na.total !== null && nb.total !== null && !na.total.eq(nb.total));
+      if (totalsDiffer || !sameTexts(na.texts, nb.texts)) out.push({ kind: 'change', key: k, label: nb.label, from: na, to: nb });
+    }
+  }
+  for (const [k, na] of a) if (!b.has(k)) out.push({ kind: 'remove', key: k, label: na.label, from: na });
+  return out;
 }

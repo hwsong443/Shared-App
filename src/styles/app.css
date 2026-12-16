@@ -1865,6 +1865,15 @@ select {
 .app.nav-bottom .toast-region {
   bottom: calc(var(--sab) + var(--nav-h) + 16px);
 }
+/* With a rail, centre the toast in the content column so it never covers the rail or a safe area. */
+.app.nav-rail-left .toast-region {
+  left: calc(50% + (var(--rail-w) + var(--sal)) / 2);
+  width: min(520px, calc(100vw - var(--rail-w) - var(--sal) - var(--sar) - 24px));
+}
+.app.nav-rail-right .toast-region {
+  left: calc(50% - (var(--rail-w) + var(--sar)) / 2);
+  width: min(520px, calc(100vw - var(--rail-w) - var(--sar) - var(--sal) - 24px));
+}
 .toast {
   pointer-events: auto;
   display: flex;

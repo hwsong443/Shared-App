@@ -79,7 +79,8 @@ export async function commit(fsHost, projectId, docs) {
 
 export async function getDocRaw(fsHost, projectId, path) {
   assertDemoTarget(projectId, fsHost);
-  const res = await fetch(`${base(fsHost, projectId)}/${path}`, { headers: owner });
+  const encoded = path.split('/').map(encodeURIComponent).join('/');
+  const res = await fetch(`${base(fsHost, projectId)}/${encoded}`, { headers: owner });
   return res.ok ? res.json() : null;
 }
 

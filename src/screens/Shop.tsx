@@ -8,7 +8,7 @@ import { adjustPatch, parseRowAmount, purchasePatch, rowInputUnit, type Generate
 import { EDITOR_UNITS, formatAmount, unitLabel } from '../domain/units';
 import { Dialog, PageTitle, Progress, SyncBadge, Unavailable } from '../ui/components';
 import { IconCalendar, IconChevronLeft, IconChevronRight, IconPlus } from '../ui/icons';
-import { useLayout } from '../ui/layout';
+import { navPlacement, useLayout } from '../ui/layout';
 import { navigate } from '../ui/router';
 import { ShopRow } from './DayParts';
 import { MonthCalendar } from './Plan';
@@ -60,9 +60,10 @@ export function Shop() {
             {dateSelector}
             {addButton}
           </>
-        ) : (
+        ) : navPlacement(layout) === 'bottom' ? (
+          // With a rail, the rail's status control is the single sync status (and the way to Settings).
           <SyncBadge />
-        )}
+        ) : null}
       </header>
       {!inlineHeader && dateSelector}
       {selectedDate !== today && (

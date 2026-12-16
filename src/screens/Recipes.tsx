@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { deleteRecipe, restoreRecipe, setFavourite } from '../data/actions';
-import { useStore, useUi } from '../data/context';
+import { useStore, useStoreHandle, useUi } from '../data/context';
 import { useLibrary } from '../data/hooks';
-import { matchesSearch } from '../domain/recipe';
+import { filterHeads } from '../domain/recipe';
 import { Rational, parseQuantity } from '../domain/rational';
 import type { RecipeHead } from '../domain/types';
 import { formatRecipeAmount } from '../domain/units';
@@ -48,7 +48,7 @@ function Library({ selectedId, layout }: { selectedId: string | null; layout: La
   const store = useStore();
   const { heads, deleted } = useLibrary();
   const { recipeQuery, setRecipeQuery } = useUi();
-  const shown = heads.filter((h) => matchesSearch(h, recipeQuery));
+  const shown = filterHeads(heads, recipeQuery);
   const grid = layout === 'landscape' || layout === 'tablet';
   return (
     <section aria-labelledby="lib-title" data-testid="library">
@@ -98,8 +98,9 @@ function Library({ selectedId, layout }: { selectedId: string | null; layout: La
   );
 }
 
-function RecipeRow({ head, selected, fav, compactMeta }: { head: RecipeHead; selected: boolean; fav: boolean; compactMeta: boolean }) {
-  const store = useStore();
+/** 8d: rows only re-render when their own props change (head object, selection, favourite). */
+const RecipeRow = memo(function RecipeRow({ head, selected, fav, compactMeta }: { head: RecipeHead; selected: boolean; fav: boolean; compactMeta: boolean }) {
+  const store = useStoreHandle();
   return (
     <li className={`recipe-row${selected ? ' selected' : ''}`} data-testid="recipe-row">
       <a
@@ -125,7 +126,7 @@ function RecipeRow({ head, selected, fav, compactMeta }: { head: RecipeHead; sel
       </button>
     </li>
   );
-}
+});
 
 function scaled(qty: string | null, unit: string, text: string | null, factor: Rational): string {
   const q = qty ? parseQuantity(qty) : null;

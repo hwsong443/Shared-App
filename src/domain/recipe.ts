@@ -157,10 +157,29 @@ export function sortHeads<T extends Pick<RecipeHead, 'nameKey' | 'id'>>(heads: T
   return [...heads].sort((a, b) => a.nameKey.localeCompare(b.nameKey, 'en-GB') || a.id.localeCompare(b.id));
 }
 
-export function matchesSearch(head: Pick<RecipeHead, 'search'>, query: string): boolean {
+/**
+ * Prepares a search once per query (normalised and split outside the row loop).
+ * Every term must appear as a substring of the stored `search` text.
+ */
+export function prepareSearch(query: string): ((head: Pick<RecipeHead, 'search'>) => boolean) | null {
   const q = normaliseName(query);
-  if (!q) return true;
-  return q.split(' ').every((term) => head.search.includes(term));
+  if (!q) return null;
+  const terms = q.split(' ');
+  return (head) => {
+    for (const t of terms) if (!head.search.includes(t)) return false;
+    return true;
+  };
+}
+
+export function matchesSearch(head: Pick<RecipeHead, 'search'>, query: string): boolean {
+  const p = prepareSearch(query);
+  return p ? p(head) : true;
+}
+
+/** Shared list filter for Recipes and the Picker: keeps the given (sorted) order; empty query returns the input. */
+export function filterHeads<T extends Pick<RecipeHead, 'search'>>(heads: T[], query: string): T[] {
+  const p = prepareSearch(query);
+  return p ? heads.filter(p) : heads;
 }
 
 export function draftsEqual(a: RecipeDraft, b: RecipeDraft): boolean {

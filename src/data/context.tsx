@@ -16,6 +16,13 @@ export function useStore(): HouseholdStore {
   return store;
 }
 
+/** The store for dispatching actions only: does NOT re-render on store updates (8d). */
+export function useStoreHandle(): HouseholdStore {
+  const store = useContext(StoreCtx);
+  if (!store) throw new Error('No store');
+  return store;
+}
+
 export function useTimeZone(): string {
   const store = useStore();
   return store.household?.timeZone ?? 'Europe/London';
@@ -43,7 +50,10 @@ export function useToday(): string {
 export interface Toast {
   id: number;
   message: string;
-  undo?: () => void;
+  /** Undo returns a result for meal operations (refused/already); other undos return nothing. */
+  undo?: () => unknown;
+  /** A non-undo follow-up action, e.g. "Review" after a refused Undo. */
+  action?: { label: string; run: () => void };
 }
 
 interface UiState {
@@ -52,7 +62,7 @@ interface UiState {
   recipeQuery: string;
   setRecipeQuery: (q: string) => void;
   toast: Toast | null;
-  showToast: (message: string, undo?: () => void) => void;
+  showToast: (message: string, undo?: () => unknown, action?: Toast['action']) => void;
   dismissToast: () => void;
 }
 
@@ -77,7 +87,11 @@ function writeSession(key: string, v: unknown) {
 export function UiProvider({ children, initialToday }: { children: ReactNode; initialToday: string }) {
   const [selectedDate, setSel] = useState<string>(() => {
     const q = new URLSearchParams(location.search).get('d');
-    if (q && isValidDateKey(q)) return q;
+    if (q && isValidDateKey(q)) {
+      // A deep-linked date is remembered like any other selection (survives reload).
+      writeSession('mp:sel', { date: q, today: initialToday });
+      return q;
+    }
     const s = readSession<{ date: string; today: string } | null>('mp:sel', null);
     // Launching the app starts on today; a reload within the same day keeps the selection.
     return s && s.today === initialToday && isValidDateKey(s.date) ? s.date : initialToday;
@@ -101,12 +115,12 @@ export function UiProvider({ children, initialToday }: { children: ReactNode; in
     if (timer.current) clearTimeout(timer.current);
     setToast(null);
   }, []);
-  const showToast = useCallback((message: string, undo?: () => void) => {
+  const showToast = useCallback((message: string, undo?: () => unknown, action?: Toast['action']) => {
     if (timer.current) clearTimeout(timer.current);
-    const t = { id: Date.now(), message, undo };
+    const t = { id: Date.now(), message, undo, action };
     setToast(t);
     // Undo stays long enough to reach comfortably (and for screen-reader users).
-    timer.current = setTimeout(() => setToast((cur) => (cur?.id === t.id ? null : cur)), undo ? 9000 : 4000);
+    timer.current = setTimeout(() => setToast((cur) => (cur?.id === t.id ? null : cur)), undo || action ? 9000 : 4000);
   }, []);
 
   const value = useMemo(

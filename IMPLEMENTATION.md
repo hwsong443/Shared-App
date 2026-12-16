@@ -43,3 +43,35 @@ Short, durable progress record. On resuming: read this, check `git status`/`git 
 
 ## Next action
 - Owner review of branch `feature/meal-planner`; owner setup steps in README.
+
+## Correctness, recovery and performance pass (request of 16 Dec, base 9f6e73e)
+
+Environment: build sandbox (Linux, Node 22.23, JDK 21, Chrome for Testing 158 via `PW_CHROME_CHANNEL=chrome`;
+WebKit not downloadable here). Owner's Mac runs WebKit. Changes left uncommitted in the owner's checkout.
+
+| ID | Status | Evidence (test) | Outstanding |
+| --- | --- | --- | --- |
+| F01 | fixed (`actions.ts` writeCells/makeUndo/moveMeal, `SlotActions.tsx`) | `e2e/meals.spec.ts` "F01 …" (A/B, A/empty for absent, cleared and H; same-cell) | WebKit run on the Mac |
+| F02 | fixed (undo expects the produced revision; one batch; one-shot Undo; refused toast with Review) | `e2e/meals.spec.ts` "F02 …" incl. double-tap and offline replay | WebKit |
+| F03 | fixed (`data/cell.ts` useCellResolution; confirm bound to shown revision) | `e2e/meals.spec.ts` F01/F02 destination cases, "destination revision changed" | WebKit |
+| F04 | fixed (move recovery records source+dest+revisions; Settings review; legacy not guessed) | `e2e/meals.spec.ts` "F04 move recovery records" | — |
+| F05 | reproduced → fixed (sparse item patches; rules validate present fields) | `tests/rules` "F05 sparse first writes…"; `e2e/shopping.spec.ts` 4 reconnect-order cases + descriptive tick | Deploy rules with the app (owner) |
+| F06 | fixed (`data/backup.ts`: server-only preview; per-chunk transaction re-read + reclassify; dependants of conflicting versions skipped and reported) | `e2e/backup.spec.ts` "F06 …" (fails with reclassification disabled: 5 added instead of 3) | — |
+| F07 | fixed (single job guard incl. `navigator.locks`; offline disables confirm/resume; progress after confirmed commit; visible checkpoint failure) | `e2e/backup.spec.ts` "F06/F07 interruption…", "F07 double confirm / cancel / failed commit" | Storage-failure path not exercised by a test |
+| F08 | fixed (`domain/exportJob.ts` manifest per job, explicit failures, validation before download, retire then clean-up, legacy restart, read budget) | `tests/unit/export-job.test.ts` (11 tests); `e2e/backup.spec.ts` "F08: … pauses at its read budget resumes …" (fails without the Resume fix); scale run: 84,384 records exported in 723 s with 4 resumes | — |
+| F09 | reproduced (6 fetches) → fixed (keyed loads, statuses missing/unavailable/failed, bounded backoff, reconnect/Retry) | `e2e/versions.spec.ts` (2 tests) | — |
+| F10 | fixed (per-day coverage counts from server-confirmed results; hydration + count required offline; warm-up ignores cache fallbacks; legacy knownDays ignored) | `e2e/coverage.spec.ts` (4 tests; eviction test fails without the count check); flows "uncached day offline" | Previously warmed days show unavailable offline until the next online visit (one-off after upgrade) |
+| F11 | fixed (stale 'other' entries compared field-by-field with the server; 'uncertain' status kept for review; write order tracked per path) | `e2e/shopping.spec.ts` "F11 …" (2 tests, incl. sign-out scoping) | — |
+| F12 | fixed (Picker selection keyed by id+version; confirmation bound to shown slot revision) | `e2e/meals.spec.ts` "F12 picker…" | — |
+| F13 | reproduced → fixed (flush latest draft on leave/hide/unload; invalidate after save/discard; Back/swipe-back keeps a recoverable draft with "Return to draft") | `e2e/editor.spec.ts` (3 tests; Back test fails without the flush) | Real iOS swipe-back on the phones |
+| F14 | fixed (`domain/shopping.ts` requirementDiff on exact values and texts) | `tests/unit/requirement-diff.test.ts` (6), `e2e/meals.spec.ts` "F14 …" | — |
+| F15 | reproduced → fixed (rail layouts: one status; toast centred in the content column) | `e2e/screens.spec.ts` "F15 …" (4 tests; fail without the fix) | Real-device safe areas |
+| F16 | fixed (`parseBackup` rejects duplicate favourites) | `tests/unit/backup.test.ts` two F16 cases | — |
+
+Performance (Node 22 V8 microbenchmarks, `bench/domain.bench.test.ts`, 12 warm-up + 60 alternating batches, median ms/op):
+search 365 heads 0.064 → 0.0087, 3,650 heads 0.66 → 0.085; shopping tick (20 rows) 0.048 → 0.014; calendar grid 0.072 → 0.0002.
+Date hopping (100 days, `e2e/perf.spec.ts`, one run each): 6.5 s → 5.2 s; peak listeners 116 → 14; counted reads 239 → 68.
+Scale (`npm run test:scale`, 10-year synthetic data, local emulator): cold load 5.4 s, warm reload 1.0 s, deep link to a historic day 0.9 s, in-app historic day 6.4 s, reconnect read delta 26, import scan resumed at 600 of 84,384.
+Rejected: lazy-loading Settings (≈2 % of JS, everything is precached anyway); removing re2js (Firestore's own dependency).
+
+Baselines (before changes): `.local/bench-baseline.json`, `.local/perf-baseline.json` (git-ignored).

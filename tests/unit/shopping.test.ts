@@ -172,3 +172,27 @@ describe('daily shopping engine', () => {
     expect(id).toBe(fixtureItemDocId('2026-12-15', key));
   });
 });
+
+describe('8b cached requirements', () => {
+  it('re-applying day state to cached requirements equals the uncached build, and never mutates the cache', async () => {
+    const { applyDayState, buildDayShopping, computeRequirements } = await import('../../src/domain/shopping');
+    const meals = [
+      { slot: 'lunch' as const, recipeId: 'r1', recipeName: 'A', plannedServings: 3, baseServings: 2, ingredients: [{ id: 'i1', name: 'Rice', qty: '100', unit: 'g', text: null }, { id: 'i2', name: 'Salt', qty: null, unit: '', text: 'to taste' }] },
+      { slot: 'dinner' as const, recipeId: 'r2', recipeName: 'B', plannedServings: 2, baseServings: 2, ingredients: [{ id: 'i1', name: 'Rice', qty: '0.2', unit: 'kg', text: null }] },
+    ];
+    const ser = (x: unknown) => JSON.stringify(x, (_k, v) => (typeof v === 'bigint' ? `${v}n` : v));
+    const req = computeRequirements(meals as never);
+    const snapshot = ser(req);
+    const states = [
+      [],
+      [{ key: 'rice|mass', purchased: '200', checked: false, adjust: null, excluded: false }],
+      [{ key: 'rice|mass', purchased: '200', checked: false, adjust: '-50', excluded: false }, { key: 'salt|text', purchased: null, checked: true, adjust: null, excluded: false }],
+      [{ key: 'rice|mass', purchased: null, checked: false, adjust: null, excluded: true }],
+    ];
+    const extras = [{ id: 'e1', dateKey: '2026-12-15', name: 'Milk', qty: '1', unit: 'l', text: null, purchased: false, deleted: false, createdAtMs: 1 }];
+    for (const st of states) {
+      expect(ser(applyDayState(req, st, extras as never))).toBe(ser(buildDayShopping(meals as never, st, extras as never)));
+    }
+    expect(ser(req)).toBe(snapshot);
+  });
+});

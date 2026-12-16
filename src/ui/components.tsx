@@ -125,7 +125,8 @@ export interface MealCardProps {
   title?: string;
   minutes?: number;
   servings?: number;
-  status?: 'ready' | 'loading' | 'unavailable' | 'missing';
+  status?: 'ready' | 'loading' | 'unavailable' | 'missing' | 'failed';
+  onRetry?: () => void;
   onOpen?: () => void;
   onChoose?: () => void;
   onMenu?: () => void;
@@ -133,7 +134,7 @@ export interface MealCardProps {
   testId?: string;
 }
 
-export function MealCard({ slot, title, minutes, servings, status = 'ready', onOpen, onChoose, onMenu, menuStyle = 'dots', testId }: MealCardProps) {
+export function MealCard({ slot, title, minutes, servings, status = 'ready', onRetry, onOpen, onChoose, onMenu, menuStyle = 'dots', testId }: MealCardProps) {
   const label = slot === 'lunch' ? 'Lunch' : 'Dinner';
   const headingId = useId();
   return (
@@ -146,6 +147,12 @@ export function MealCard({ slot, title, minutes, servings, status = 'ready', onO
         {status === 'loading' && <p className="meal-note">Loading…</p>}
         {status === 'unavailable' && <p className="meal-note">Not available offline</p>}
         {status === 'missing' && <p className="meal-note">This saved recipe version could not be found.</p>}
+        {status === 'failed' && <p className="meal-note">This recipe couldn’t be loaded.</p>}
+        {(status === 'missing' || status === 'failed' || status === 'unavailable') && onRetry && (
+          <button type="button" className="text-btn" onClick={onRetry} data-testid={`retry-${slot}`}>
+            Retry
+          </button>
+        )}
         {status === 'ready' && title && (
           <>
             <button type="button" className="meal-title-btn" onClick={onOpen}>
@@ -211,22 +218,40 @@ export function Dialog({ open, onClose, title, children, actions, className = ''
 }
 
 export function ToastRegion() {
-  const { toast, dismissToast } = useUi();
+  const { toast, dismissToast, showToast } = useUi();
   return (
     <div className="toast-region" aria-live="polite" role="status">
       {toast && (
-        <div className="toast" key={toast.id}>
+        <div className="toast" key={toast.id} data-testid="toast">
           <span>{toast.message}</span>
           {toast.undo && (
             <button
               type="button"
               className="toast-undo"
-              onClick={() => {
-                toast.undo?.();
+              onClick={(e) => {
+                // One tap only: disable before running so a double tap can't fire twice.
+                e.currentTarget.disabled = true;
+                const result = toast.undo?.() as { kind?: string; message?: string; dateKey?: string } | undefined;
                 dismissToast();
+                if (result?.kind === 'refused') {
+                  const d = result.dateKey;
+                  showToast(result.message ?? 'Not undone.', undefined, d ? { label: 'Review', run: () => navigate(`/plan?d=${d}`) } : undefined);
+                }
               }}
             >
               Undo
+            </button>
+          )}
+          {toast.action && (
+            <button
+              type="button"
+              className="toast-undo"
+              onClick={() => {
+                toast.action?.run();
+                dismissToast();
+              }}
+            >
+              {toast.action.label}
             </button>
           )}
           <button type="button" className="toast-close" aria-label="Dismiss" onClick={dismissToast}>

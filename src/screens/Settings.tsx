@@ -1,6 +1,10 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { restoreRecipe, setMeal, setTimeZone, saveRecipe, type MealChoice } from '../data/actions';
-import { clearExportCheckpoint, downloadJson, exportBackup, ImportRunner, PausedError, type ImportPreview, type JobProgress } from '../data/backup';
+import { choiceOf, moveMeal, restoreRecipe, setMeal, setTimeZone, saveRecipe, type MealChoice } from '../data/actions';
+import { getDocFromServer } from 'firebase/firestore';
+import { toMeal } from '../data/convert';
+import { mealId, paths } from '../data/paths';
+import { CheckpointError, downloadJson, exportBackup, ImportRunner, JobBusyError, PausedError, type ImportPreview, type ImportReport, type JobProgress } from '../data/backup';
+import { ExportIncompleteError, ExportInconsistentError, ExportPausedError, LegacyCheckpointError } from '../domain/exportJob';
 import { useStore, useUi } from '../data/context';
 import { useLibrary } from '../data/hooks';
 import type { JournalEntry } from '../data/journal';
@@ -159,13 +163,6 @@ function ChangesPage() {
   const { showToast } = useUi();
   const entries = store.journal.all().filter((e) => e.status !== 'pending');
   const pending = store.journal.pending();
-  const reapplyMeal = (e: JournalEntry) => {
-    const r = e.recovery as { dateKey: string; slot: Slot; choice: MealChoice | null } | undefined;
-    if (!r) return;
-    store.discard(e.id);
-    setMeal(store, r.dateKey, r.slot, r.choice, 'Reapply change');
-    showToast('Reapplied your change on top of the latest version');
-  };
   const copyRecipe = (e: JournalEntry) => {
     const r = e.recovery as { draft?: RecipeDraft } | undefined;
     if (!r?.draft) return;
@@ -180,18 +177,14 @@ function ChangesPage() {
         {entries.map((e) => (
           <li key={e.id} className="card" data-testid="change-entry">
             <p>
-              <strong>{e.label}</strong> — {e.status === 'conflict' ? 'Conflict' : e.status === 'exhausted' ? 'Waiting for quota' : 'Sync failed'}
+              <strong>{e.label}</strong> — {e.status === 'conflict' ? 'Conflict' : e.status === 'uncertain' ? 'Couldn’t confirm' : e.status === 'exhausted' ? 'Waiting for quota' : 'Sync failed'}
             </p>
             {e.error && <p className="muted-text">{e.error}</p>}
             <div className="button-row">
               <button type="button" className="pill-btn outline small" onClick={() => store.discard(e.id)}>
-                {e.status === 'conflict' ? 'Keep current' : 'Discard'}
+                {e.status === 'conflict' || e.status === 'uncertain' ? 'Keep current' : 'Discard'}
               </button>
-              {e.status === 'conflict' && e.kind === 'meal' && (
-                <button type="button" className="pill-btn primary small" onClick={() => reapplyMeal(e)}>
-                  Reapply mine
-                </button>
-              )}
+              {e.status === 'conflict' && e.kind === 'meal' && <MealConflictReview entry={e} onDone={(msg) => showToast(msg)} />}
               {e.status === 'conflict' && e.kind === 'recipe' && (e.recovery as { draft?: unknown } | undefined)?.draft !== undefined && (
                 <>
                   <button
@@ -211,6 +204,11 @@ function ChangesPage() {
                   Retry
                 </button>
               )}
+              {e.status === 'uncertain' && (
+                <button type="button" className="pill-btn soft small" onClick={() => store.retry(e.id)} data-testid="apply-again">
+                  Apply mine again
+                </button>
+              )}
             </div>
           </li>
         ))}
@@ -226,6 +224,85 @@ function ChangesPage() {
         </section>
       )}
     </SubPage>
+  );
+}
+
+type CellSnap = { dateKey: string; slot: Slot; choice: MealChoice | null; changeId: string | null };
+type MealRecovery =
+  | { type: 'set'; dateKey: string; slot: Slot; choice: MealChoice | null }
+  | { type: 'move'; source: CellSnap; dest: CellSnap; choice: MealChoice; produced?: Record<string, string> }
+  | { type: 'undo' }
+  | { type?: undefined; dateKey?: string; slot?: Slot; choice?: MealChoice | null };
+
+const sameChoice = (a: MealChoice | null, b: MealChoice | null) => JSON.stringify(a) === JSON.stringify(b);
+
+/**
+ * Explicit review of a rejected meal change. Fetches the current cells from the server; reapplies
+ * only a still-valid change, and a move only as one atomic move (never a lone destination write).
+ */
+function MealConflictReview({ entry, onDone }: { entry: JournalEntry; onDone: (msg: string) => void }) {
+  const store = useStore();
+  const r = (entry.recovery ?? {}) as MealRecovery;
+  const [state, setState] = useState<{ kind: 'idle' } | { kind: 'checking' } | { kind: 'valid'; apply: () => void; text: string } | { kind: 'invalid'; text: string }>({ kind: 'idle' });
+  const fetchCell = async (c: { dateKey: string; slot: Slot }) => {
+    const snap = await getDocFromServer(paths.meal(store.db, mealId(c.dateKey, c.slot)));
+    const m = snap.exists() ? toMeal(snap.id, snap.data()) : null;
+    return { changeId: m?.changeId ?? null, choice: choiceOf(m ?? undefined) };
+  };
+  const review = async () => {
+    setState({ kind: 'checking' });
+    try {
+      if (r.type === 'move') {
+        const [src, dst] = await Promise.all([fetchCell(r.source), fetchCell(r.dest)]);
+        if (src.changeId === r.source.changeId && sameChoice(src.choice, r.choice) && dst.changeId === r.dest.changeId) {
+          setState({
+            kind: 'valid',
+            text: 'Both slots are unchanged since you tried. You can move the meal now.',
+            apply: () => {
+              moveMeal(store, { id: mealId(r.source.dateKey, r.source.slot), dateKey: r.source.dateKey, slot: r.source.slot, recipeId: r.choice.recipeId, versionId: r.choice.versionId, servings: r.choice.servings, changeId: src.changeId!, updatedBy: '', updatedAtMs: null }, { dateKey: r.dest.dateKey, slot: r.dest.slot, changeId: dst.changeId, choice: dst.choice });
+              store.discard(entry.id);
+              onDone('Moved the meal.');
+            },
+          });
+        } else {
+          setState({ kind: 'invalid', text: `The meal wasn’t moved: ${src.changeId !== r.source.changeId ? `${r.source.dateKey} ${r.source.slot}` : `${r.dest.dateKey} ${r.dest.slot}`} has changed since. Plan it again if you still want to.` });
+        }
+      } else if (r.type === 'set' || (r.type === undefined && r.dateKey && r.slot && r.choice !== undefined && !entry.label.startsWith('Move'))) {
+        const cell = { dateKey: r.dateKey!, slot: r.slot! };
+        const cur = await fetchCell(cell);
+        setState({
+          kind: 'valid',
+          text: `Currently: ${cur.choice ? (store.heads.get(cur.choice.recipeId)?.name ?? 'a meal') + `, ${cur.choice.servings} servings` : 'empty'}. Reapplying replaces that.`,
+          apply: () => {
+            setMeal(store, cell.dateKey, cell.slot, r.choice ?? null, 'Reapply change', cur.changeId);
+            store.discard(entry.id);
+            onDone('Reapplied your change on top of the latest version.');
+          },
+        });
+      } else {
+        setState({ kind: 'invalid', text: 'This change can’t be safely reapplied (it was an Undo, or an older record without enough detail). Nothing was changed.' });
+      }
+    } catch {
+      setState({ kind: 'invalid', text: 'Couldn’t check the current plan. Reconnect and try again.' });
+    }
+  };
+  if (state.kind === 'idle' || state.kind === 'checking')
+    return (
+      <button type="button" className="pill-btn primary small" disabled={state.kind === 'checking' || store.isOffline()} onClick={() => void review()}>
+        {state.kind === 'checking' ? 'Checking…' : 'Review'}
+      </button>
+    );
+  return (
+    <div className="review-box">
+      <p className="muted-text" role="status">
+        {state.text}
+      </p>
+      {state.kind === 'valid' && (
+        <button type="button" className="pill-btn primary small" onClick={state.apply}>
+          {r.type === 'move' ? 'Move again' : 'Reapply mine'}
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -357,16 +434,27 @@ function BackupPage() {
   const fileRef = useRef<HTMLInputElement>(null);
   const offline = store.isOffline();
 
-  const doExport = async (source: 'server' | 'cache') => {
+  const [legacy, setLegacy] = useState(false);
+  const [report, setReport] = useState<ImportReport | null>(null);
+  const [writing, setWriting] = useState(false);
+  const kindOf = (e: unknown): 'paused' | 'error' => (e instanceof PausedError || e instanceof ExportPausedError ? 'paused' : 'error');
+
+  const doExport = async (source: 'server' | 'cache', restart = false) => {
     setBusy(true);
     setMessage(null);
+    setLegacy(false);
     try {
-      const data = await exportBackup(store, source, setProgress);
+      const { file, finish } = await exportBackup(store, source, setProgress, { restart });
       const stamp = new Date().toISOString().slice(0, 10);
-      downloadJson(`meal-planner-backup-${stamp}${source === 'cache' ? '-partial' : ''}.json`, data);
+      // The file passed the import validation before we get here; hand it to the browser, then retire the job.
+      downloadJson(`meal-planner-backup-${stamp}${source === 'cache' ? '-partial' : ''}.json`, file);
+      await finish();
       setMessage({ kind: 'ok', text: source === 'cache' ? 'Downloaded a PARTIAL backup of the data saved on this phone. It may be missing records.' : 'Backup downloaded. Keep it somewhere private — it contains your household’s plans.' });
     } catch (e) {
-      setMessage({ kind: e instanceof PausedError ? 'paused' : 'error', text: (e as Error).message });
+      if (e instanceof LegacyCheckpointError) setLegacy(true);
+      const restartable = e instanceof ExportIncompleteError || e instanceof ExportInconsistentError;
+      if (restartable) setLegacy(true);
+      setMessage({ kind: e instanceof JobBusyError ? 'error' : kindOf(e), text: (e as Error).message });
     } finally {
       setBusy(false);
       setProgress(null);
@@ -375,6 +463,7 @@ function BackupPage() {
 
   const onFile = async (file: File) => {
     setMessage(null);
+    setReport(null);
     setPreview(null);
     try {
       if (file.size > 200 * 1024 * 1024) throw new BackupError('This file is too large.');
@@ -401,17 +490,27 @@ function BackupPage() {
   };
 
   const write = async () => {
-    if (!runner) return;
+    if (!runner || runner.busy) return;
     setBusy(true);
+    setWriting(true);
     try {
-      const n = await runner.write(setProgress);
-      setMessage({ kind: 'ok', text: `Imported ${n} record${n === 1 ? '' : 's'}.` });
-      setPreview(null);
-      setRunner(null);
+      const r = await runner.write(setProgress);
+      setReport(r);
+      setMessage({
+        kind: r.cancelled ? 'paused' : 'ok',
+        text: r.cancelled
+          ? `Restore stopped. ${r.added} record${r.added === 1 ? ' was' : 's were'} added before stopping; you can resume.`
+          : `Restore finished: ${r.added} added, ${r.skipped} already present, ${r.conflicts.length} kept as they are.`,
+      });
+      if (!r.cancelled) {
+        setPreview(null);
+        setRunner(null);
+      }
     } catch (e) {
-      setMessage({ kind: e instanceof PausedError ? 'paused' : 'error', text: (e as Error).message });
+      setMessage({ kind: e instanceof CheckpointError ? 'error' : kindOf(e), text: (e as Error).message });
     } finally {
       setBusy(false);
+      setWriting(false);
       setProgress(null);
     }
   };
@@ -432,8 +531,13 @@ function BackupPage() {
           )}
         </div>
         {offline && <p className="muted-text small">A complete backup needs a connection.</p>}
-        {message?.kind === 'paused' && !runner && (
-          <button type="button" className="text-btn" onClick={() => void clearExportCheckpoint(store).then(() => setMessage(null))}>
+        {message?.kind === 'paused' && !runner && !legacy && (
+          <button type="button" className="pill-btn soft" disabled={busy || offline} onClick={() => void doExport('server')} data-testid="export-resume">
+            Resume download
+          </button>
+        )}
+        {(legacy || (message?.kind === 'paused' && !runner)) && (
+          <button type="button" className="text-btn" disabled={busy || offline} onClick={() => void doExport('server', true)} data-testid="export-restart">
             Start the download again from the beginning
           </button>
         )}
@@ -477,19 +581,37 @@ function BackupPage() {
               </details>
             )}
             <div className="button-row">
-              <button type="button" className="text-btn" onClick={() => (void runner?.cancel(), setPreview(null), setRunner(null))}>
-                Cancel
-              </button>
-              <button type="button" className="pill-btn primary" disabled={busy || preview.add === 0} onClick={() => void write()} data-testid="confirm-import">
+              {writing ? (
+                <button type="button" className="text-btn" onClick={() => void runner?.cancel()} data-testid="cancel-import">
+                  Stop after this step
+                </button>
+              ) : (
+                <button type="button" className="text-btn" disabled={busy} onClick={() => (void runner?.discard(), setPreview(null), setRunner(null))}>
+                  Cancel
+                </button>
+              )}
+              <button type="button" className="pill-btn primary" disabled={busy || offline || preview.add === 0} onClick={() => void write()} data-testid="confirm-import">
                 Import {preview.add} record{preview.add === 1 ? '' : 's'}
               </button>
             </div>
           </div>
         )}
-        {message?.kind === 'paused' && runner && (
-          <button type="button" className="pill-btn soft" onClick={() => void (preview ? write() : scan(runner))}>
+        {message && message.kind !== 'ok' && runner && (
+          <button type="button" className="pill-btn soft" disabled={busy || offline} onClick={() => void (preview ? write() : scan(runner))} data-testid="import-resume">
             Resume
           </button>
+        )}
+        {report && report.conflicts.length > 0 && (
+          <details data-testid="import-report">
+            <summary>{report.conflicts.length} record{report.conflicts.length === 1 ? '' : 's'} kept as they are</summary>
+            <ul className="plain-list">
+              {report.conflicts.slice(0, 100).map((c) => (
+                <li key={`${c.collection}/${c.id}`}>
+                  {c.collection} {c.id}: {c.reason}
+                </li>
+              ))}
+            </ul>
+          </details>
         )}
       </section>
       {progress && (

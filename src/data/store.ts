@@ -31,7 +31,7 @@ import { shouldPauseOptional, validateUsageSummary, worstLevel, levelFor, SPARK_
 import { toExtra, toHead, toItem, toMeal, toVersion } from './convert';
 import { Journal, SESSION_ID, type JournalEntry, type WriteOp } from './journal';
 import { local, userKey } from './localStore';
-import { paths } from './paths';
+import { mealId, paths } from './paths';
 
 export type SyncState = 'synced' | 'syncing' | 'offline' | 'offline-pending' | 'unavailable' | 'conflict' | 'failed';
 export type Availability = 'ready' | 'loading' | 'unavailable';
@@ -48,6 +48,8 @@ interface RangeSub {
   unsubs: Unsubscribe[];
   disposeTimer: ReturnType<typeof setTimeout> | null;
   serverSeen: boolean;
+  /** Listener keys (meals range, day items, day extras) that delivered any snapshot this session. */
+  hydrated: Set<string>;
 }
 
 export interface LocalUsage {
@@ -58,7 +60,17 @@ export interface LocalUsage {
 }
 
 const SNAP = { serverTimestamps: 'estimate' } as const;
-const KNOWN_MAX = 800;
+
+function targetsOf(e: Pick<JournalEntry, 'target' | 'targets'>) {
+  return e.targets ?? (e.target ? [e.target] : []);
+}
+const COVERAGE_MAX = 2400;
+/** Idle (grace-period) range listeners kept at most; older ones are disposed early. */
+const IDLE_LISTENERS_MAX = 12;
+
+export type VersionStatus = 'loading' | 'unavailable' | 'missing' | 'failed';
+/** Automatic retries back off 2 s, 4 s, 8 s, 16 s, 32 s, then stop until reconnect or Retry. */
+export const VERSION_BACKOFF_MS = [2_000, 4_000, 8_000, 16_000, 32_000];
 
 export class HouseholdStore {
   readonly uid: string;
@@ -68,9 +80,18 @@ export class HouseholdStore {
   rev = 0;
   household: HouseholdMeta | null = null;
   heads = new Map<string, RecipeHead>();
+  /** Bumped on every head mutation (snapshot, optimistic overlay, rollback) so derived sorts can be cached. */
+  headsRev = 0;
   favourites = new Map<string, boolean>();
   versions = new Map<string, RecipeVersion>();
-  versionStatus = new Map<string, 'loading' | 'unavailable' | 'missing'>();
+  /** loading | unavailable (offline, not cached) | missing (server says absent) | failed (server error). */
+  versionStatus = new Map<string, VersionStatus>();
+  /** F09: per-version attempt bookkeeping; `fetches` counts actual server/cache lookups (debug/tests). */
+  versionAttempts = new Map<string, { failures: number; nextAt: number }>();
+  versionFetches = new Map<string, number>();
+  /** Bumped on reconnect and explicit retry so keyed loaders re-request failed versions. */
+  versionEpoch = 0;
+  now: () => number = () => Date.now();
   meals = new Map<string, Meal>();
   items = new Map<string, ItemState>();
   extras = new Map<string, Extra>();
@@ -83,13 +104,25 @@ export class HouseholdStore {
   /** Pause optional work (prefetch, large imports) when quota is critical. */
   optionalPaused = false;
 
+  /** Per-date indexes kept in step with `items`/`extras` by every mutation path. */
+  private itemsByDate = new Map<string, Map<string, ItemState>>();
+  private extrasByDate = new Map<string, Map<string, Extra>>();
+
   private subs = new Set<() => void>();
   private meta = new Map<string, ListenerMeta>();
   private ranges = new Map<string, RangeSub>();
   private globalUnsubs: Unsubscribe[] = [];
-  private known: Set<string>;
+  /**
+   * F10: per-day coverage, recorded only from server-confirmed results: `${kind}:${date}` → number
+   * of server-confirmed documents. A day counts as complete offline only if this session's
+   * listener has hydrated it AND at least that many documents are present (partial cache
+   * eviction shows as unavailable, not as an empty day).
+   */
+  private coverage: Map<string, number>;
   private startedAt = Date.now();
   private versionLoads = new Map<string, Promise<RecipeVersion | null>>();
+  /** Idle listener keys in release order, with their dispose functions. */
+  private idle = new Map<string, () => void>();
   private localOverlay = new Map<string, RecipeHead>();
   private disposed = false;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
@@ -98,7 +131,43 @@ export class HouseholdStore {
     this.db = db;
     this.uid = uid;
     this.journal = new Journal(uid);
-    this.known = new Set(local.getJSON<string[]>(userKey(uid, 'knownDays'), []));
+    // The legacy 'knownDays' list carried no counts, so it can't prove completeness: it's ignored
+    // (those days are shown as unavailable offline until the next server-confirmed visit).
+    this.coverage = new Map(local.getJSON<[string, number][]>(userKey(uid, 'coverage'), []));
+  }
+
+  // ---------- shopping state (single mutation path) ----------
+  setItem(i: ItemState) {
+    const prev = this.items.get(i.id);
+    if (prev && prev.dateKey !== i.dateKey) this.itemsByDate.get(prev.dateKey)?.delete(i.id);
+    this.items.set(i.id, i);
+    let b = this.itemsByDate.get(i.dateKey);
+    if (!b) this.itemsByDate.set(i.dateKey, (b = new Map()));
+    b.set(i.id, i);
+  }
+  deleteItem(id: string) {
+    const prev = this.items.get(id);
+    if (prev) this.itemsByDate.get(prev.dateKey)?.delete(id);
+    this.items.delete(id);
+  }
+  setExtra(e: Extra) {
+    const prev = this.extras.get(e.id);
+    if (prev && prev.dateKey !== e.dateKey) this.extrasByDate.get(prev.dateKey)?.delete(e.id);
+    this.extras.set(e.id, e);
+    let b = this.extrasByDate.get(e.dateKey);
+    if (!b) this.extrasByDate.set(e.dateKey, (b = new Map()));
+    b.set(e.id, e);
+  }
+  deleteExtra(id: string) {
+    const prev = this.extras.get(id);
+    if (prev) this.extrasByDate.get(prev.dateKey)?.delete(id);
+    this.extras.delete(id);
+  }
+  itemsFor(dateKey: string): ItemState[] {
+    return [...(this.itemsByDate.get(dateKey)?.values() ?? [])];
+  }
+  extrasFor(dateKey: string): Extra[] {
+    return [...(this.extrasByDate.get(dateKey)?.values() ?? [])];
   }
 
   // ---------- subscription plumbing ----------
@@ -116,6 +185,9 @@ export class HouseholdStore {
   start(): void {
     const onOnline = () => {
       this.online = true;
+      // Reconnect is a meaningful moment to try versions that failed for connectivity reasons.
+      for (const [id, st] of this.versionStatus) if (st === 'unavailable' || st === 'failed') this.versionAttempts.set(id, { failures: this.versionAttempts.get(id)?.failures ?? 0, nextAt: 0 });
+      this.versionEpoch++;
       this.bump();
       void this.reconcileStale();
     };
@@ -158,6 +230,7 @@ export class HouseholdStore {
       const h = toHead(id, d);
       if (h) {
         this.heads.set(id, h);
+        this.headsRev++;
         this.localOverlay.delete(id);
       }
     });
@@ -245,6 +318,20 @@ export class HouseholdStore {
 
   private track(name: string, fromCache: boolean, pending: boolean, serverReads: number) {
     const prev = this.meta.get(name);
+    if (!fromCache && (prev?.fromCache ?? true)) {
+      // A listener just (re)gained the server: a meaningful moment to retry versions that failed
+      // for connectivity reasons (bounded: once per reconnection of a listener, not per update).
+      let retry = false;
+      for (const [id, st] of this.versionStatus) {
+        if (st !== 'unavailable' && st !== 'failed') continue;
+        const a = this.versionAttempts.get(id);
+        if (a && a.nextAt > 0 && a.failures <= VERSION_BACKOFF_MS.length) {
+          this.versionAttempts.set(id, { ...a, nextAt: 0 });
+          retry = true;
+        }
+      }
+      if (retry) this.versionEpoch++;
+    }
     this.meta.set(name, { fromCache, pending, error: null, serverSeen: (prev?.serverSeen ?? false) || !fromCache });
     if (serverReads > 0) this.countUsage('reads', serverReads);
     if (!fromCache) this.accessLost = false;
@@ -267,7 +354,7 @@ export class HouseholdStore {
     let r = this.ranges.get(key);
     if (!r) {
       this.expect(key, ...(key.startsWith('day:') ? [`${key}:x`] : []));
-      r = { refs: 0, unsubs: [], disposeTimer: null, serverSeen: false };
+      r = { refs: 0, unsubs: [], disposeTimer: null, serverSeen: false, hydrated: new Set() };
       this.ranges.set(key, r);
       r.unsubs = start();
     }
@@ -275,18 +362,30 @@ export class HouseholdStore {
       clearTimeout(r.disposeTimer);
       r.disposeTimer = null;
     }
+    this.idle.delete(key);
     r.refs++;
     const sub = r;
     return () => {
       sub.refs--;
       if (sub.refs <= 0) {
         // Short grace period avoids churn when switching tabs; then the listener is disposed.
-        sub.disposeTimer = setTimeout(() => {
+        const dispose = () => {
+          if (sub.disposeTimer) clearTimeout(sub.disposeTimer);
+          sub.disposeTimer = null;
           sub.unsubs.forEach((u) => u());
           this.ranges.delete(key);
           this.meta.delete(key);
           this.meta.delete(`${key}:x`);
-        }, 20_000);
+          this.idle.delete(key);
+        };
+        sub.disposeTimer = setTimeout(dispose, 20_000);
+        // Bound idle listeners while hopping through many dates: the oldest idle ones go first.
+        // (Pending writes live in the SDK queue and are unaffected.)
+        this.idle.set(key, dispose);
+        while (this.idle.size > IDLE_LISTENERS_MAX) {
+          const [, oldest] = this.idle.entries().next().value as [string, () => void];
+          oldest();
+        }
       }
     };
   }
@@ -308,10 +407,11 @@ export class HouseholdStore {
             }
           }
           this.track(key, snap.metadata.fromCache, snap.metadata.hasPendingWrites, snap.metadata.fromCache ? 0 : Math.max(1, changes.length));
+          const r = this.ranges.get(key);
+          r?.hydrated.add(key);
           if (!snap.metadata.fromCache) {
-            const r = this.ranges.get(key);
             if (r) r.serverSeen = true;
-            this.markKnownRange('meals', start, end);
+            this.recordCoverage('meals', start, end, snap);
           }
           for (const m of this.meals.values()) if (m.versionId && m.dateKey >= start && m.dateKey <= end) void this.ensureVersion(m.versionId);
           this.bump();
@@ -327,15 +427,21 @@ export class HouseholdStore {
     const onSnap = (kind: 'items' | 'extras', metaKey: string) => (snap: QuerySnapshot) => {
       const changes = snap.docChanges();
       for (const ch of changes) {
-        const target = kind === 'items' ? this.items : this.extras;
-        if (ch.type === 'removed') target.delete(ch.doc.id);
+        if (kind === 'items') {
+          if (ch.type === 'removed') this.deleteItem(ch.doc.id);
+          else {
+            const v = toItem(ch.doc.id, ch.doc.data(SNAP));
+            if (v) this.setItem(v);
+          }
+        } else if (ch.type === 'removed') this.deleteExtra(ch.doc.id);
         else {
-          const v = kind === 'items' ? toItem(ch.doc.id, ch.doc.data(SNAP)) : toExtra(ch.doc.id, ch.doc.data(SNAP));
-          if (v) (target as Map<string, unknown>).set(ch.doc.id, v);
+          const v = toExtra(ch.doc.id, ch.doc.data(SNAP));
+          if (v) this.setExtra(v);
         }
       }
       this.track(metaKey, snap.metadata.fromCache, snap.metadata.hasPendingWrites, snap.metadata.fromCache ? 0 : Math.max(1, changes.length));
-      if (!snap.metadata.fromCache) this.markKnown(`${kind}:${dateKey}`);
+      this.ranges.get(key)?.hydrated.add(kind);
+      if (!snap.metadata.fromCache) this.recordCoverage(kind, dateKey, dateKey, snap);
       this.bump();
     };
     return this.acquire(key, () => [
@@ -344,34 +450,47 @@ export class HouseholdStore {
     ]);
   }
 
-  private markKnownRange(kind: string, start: string, end: string) {
+  /** Records per-day counts of server-confirmed documents (pending local writes never count). */
+  private recordCoverage(kind: 'meals' | 'items' | 'extras', start: string, end: string, snap: QuerySnapshot) {
+    if (snap.metadata.fromCache) return;
+    const counts = new Map<string, number>();
+    snap.forEach((d) => {
+      if (d.metadata.hasPendingWrites) return;
+      const k = String(d.get('dateKey'));
+      counts.set(k, (counts.get(k) ?? 0) + 1);
+    });
     let d = start;
     let guard = 0;
     while (d <= end && guard++ < 62) {
-      this.known.add(`${kind}:${d}`);
+      const k = `${kind}:${d}`;
+      this.coverage.delete(k); // re-insert to keep recency order for the cap
+      this.coverage.set(k, counts.get(d) ?? 0);
       d = addDays(d, 1);
     }
-    this.persistKnown();
+    this.persistCoverage();
   }
-  private markKnown(k: string) {
-    if (this.known.has(k)) return;
-    this.known.add(k);
-    this.persistKnown();
+  private persistCoverage() {
+    if (this.coverage.size > COVERAGE_MAX) this.coverage = new Map([...this.coverage].slice(this.coverage.size - COVERAGE_MAX));
+    local.setJSON(userKey(this.uid, 'coverage'), [...this.coverage]);
   }
-  private persistKnown() {
-    let arr = [...this.known];
-    if (arr.length > KNOWN_MAX) arr = arr.slice(arr.length - KNOWN_MAX);
-    this.known = new Set(arr);
-    local.setJSON(userKey(this.uid, 'knownDays'), arr);
+  /** Debug/tests: the persisted coverage entry for one day, if any. */
+  coverageOf(kind: string, dateKey: string): number | undefined {
+    return this.coverage.get(`${kind}:${dateKey}`);
   }
 
-  /** Never show an uncached day as a known empty day. */
+  private mealDocsFor(dateKey: string) {
+    return (this.meals.has(mealId(dateKey, 'lunch')) ? 1 : 0) + (this.meals.has(mealId(dateKey, 'dinner')) ? 1 : 0);
+  }
+
+  /** Never show an uncached or partly evicted day as a known empty day. */
   mealsAvailability(dateKey: string): Availability {
-    if (this.known.has(`meals:${dateKey}`)) return 'ready';
+    const need = this.coverage.get(`meals:${dateKey}`);
     for (const [k, r] of this.ranges) {
-      if (!k.startsWith('meals:') || !r.serverSeen) continue;
+      if (!k.startsWith('meals:')) continue;
       const [, a, b] = k.split(':');
-      if (a! <= dateKey && dateKey <= b!) return 'ready';
+      if (!(a! <= dateKey && dateKey <= b!)) continue;
+      if (r.serverSeen) return 'ready';
+      if (need !== undefined && r.hydrated.has(k) && this.mealDocsFor(dateKey) >= need) return 'ready';
     }
     return this.isOffline() ? 'unavailable' : 'loading';
   }
@@ -379,34 +498,61 @@ export class HouseholdStore {
   dayAvailability(dateKey: string): Availability {
     const meals = this.mealsAvailability(dateKey);
     if (meals !== 'ready') return meals;
-    if (this.known.has(`items:${dateKey}`) && this.known.has(`extras:${dateKey}`)) return 'ready';
+    const r = this.ranges.get(`day:${dateKey}`);
+    const ok = (kind: 'items' | 'extras', have: number) => {
+      const need = this.coverage.get(`${kind}:${dateKey}`);
+      return !!r && r.hydrated.has(kind) && need !== undefined && have >= need;
+    };
+    if (ok('items', this.itemsFor(dateKey).length) && ok('extras', this.extrasFor(dateKey).length)) return 'ready';
     return this.isOffline() ? 'unavailable' : 'loading';
   }
 
   // ---------- recipe versions (immutable: cache-first is always correct) ----------
-  ensureVersion(id: string): Promise<RecipeVersion | null> {
+  /**
+   * Loads an immutable version once. Concurrent callers share one request. After a failure the
+   * same ID is not requested again until its backoff expires (bounded), the connection comes
+   * back, or the user taps Retry; a server-confirmed missing version is never auto-retried.
+   */
+  ensureVersion(id: string, opts: { force?: boolean } = {}): Promise<RecipeVersion | null> {
     const have = this.versions.get(id);
     if (have) return Promise.resolve(have);
     const inflight = this.versionLoads.get(id);
     if (inflight) return inflight;
+    const st = this.versionStatus.get(id);
+    const att = this.versionAttempts.get(id);
+    if (!opts.force && st && st !== 'loading') {
+      if (st === 'missing') return Promise.resolve(null);
+      if (!att || att.failures > VERSION_BACKOFF_MS.length || this.now() < att.nextAt) return Promise.resolve(null);
+    }
+    const uid = this.uid;
     this.versionStatus.set(id, 'loading');
     const p = (async () => {
+      this.versionFetches.set(id, (this.versionFetches.get(id) ?? 0) + 1);
       const ref = paths.version(this.db, id);
       let snap = await getDocFromCache(ref).catch(() => null);
+      let outcome: VersionStatus | null = null;
       if (!snap?.exists()) {
         try {
           snap = await getDoc(ref);
           this.countUsage('reads', 1);
+          if (!snap.exists()) outcome = snap.metadata.fromCache ? 'unavailable' : 'missing';
         } catch {
           snap = null;
+          outcome = this.isOffline() ? 'unavailable' : 'failed';
         }
       }
+      // A store that was replaced (sign-out / another account) never takes a late result.
+      if (this.disposed || this.uid !== uid) return null;
       const v = snap?.exists() ? toVersion(id, snap.data(SNAP)) : null;
       if (v) {
         this.versions.set(id, v);
         this.versionStatus.delete(id);
+        this.versionAttempts.delete(id);
       } else {
-        this.versionStatus.set(id, snap ? 'missing' : 'unavailable');
+        this.versionStatus.set(id, outcome ?? 'failed');
+        const failures = (this.versionAttempts.get(id)?.failures ?? 0) + 1;
+        const wait = VERSION_BACKOFF_MS[failures - 1];
+        this.versionAttempts.set(id, { failures, nextAt: wait === undefined ? Number.POSITIVE_INFINITY : this.now() + wait });
       }
       this.versionLoads.delete(id);
       this.bump();
@@ -414,6 +560,17 @@ export class HouseholdStore {
     })();
     this.versionLoads.set(id, p);
     return p;
+  }
+
+  /** Explicit Retry: try every failed/missing/unavailable version now. */
+  retryVersions(ids?: string[]): void {
+    for (const id of ids ?? [...this.versionStatus.keys()]) {
+      if (this.versionStatus.get(id) === 'loading') continue;
+      this.versionAttempts.delete(id);
+      void this.ensureVersion(id, { force: true });
+    }
+    this.versionEpoch++;
+    this.bump();
   }
 
   /** Warms upcoming/recent dates for offline use (skipped when quota is critical). */
@@ -430,13 +587,12 @@ export class HouseholdStore {
         getDocs(query(paths.shopExtras(this.db), where('dateKey', '>=', addDays(today, -1)), where('dateKey', '<=', addDays(today, 7)))),
       ]);
       this.countUsage('reads', Math.max(1, meals.size) + Math.max(1, items.size) + Math.max(1, extras.size));
-      this.markKnownRange('meals', start, end);
-      let d = addDays(today, -1);
-      while (d <= addDays(today, 7)) {
-        this.markKnown(`items:${d}`);
-        this.markKnown(`extras:${d}`);
-        d = addDays(d, 1);
-      }
+      // getDocs can silently fall back to the cache while nominally online: only a server result
+      // establishes coverage, and an interrupted warm-up simply records nothing.
+      if (meals.metadata.fromCache || items.metadata.fromCache || extras.metadata.fromCache) return;
+      this.recordCoverage('meals', start, end, meals);
+      this.recordCoverage('items', addDays(today, -1), addDays(today, 7), items);
+      this.recordCoverage('extras', addDays(today, -1), addDays(today, 7), extras);
       const versionIds = new Set<string>();
       meals.forEach((m) => {
         const v = m.get('versionId');
@@ -465,7 +621,7 @@ export class HouseholdStore {
    * Applies a write locally at once (latency compensation) and records it until the
    * server acknowledges it. Never awaited by the UI, so offline use is never blocked.
    */
-  commit(entry: Pick<JournalEntry, 'kind' | 'label' | 'ops' | 'target' | 'recovery'>): string {
+  commit(entry: Pick<JournalEntry, 'kind' | 'label' | 'ops' | 'target' | 'targets' | 'recovery'>): string {
     const id = newId();
     const full: JournalEntry = { ...entry, id, createdAtMs: Date.now(), session: SESSION_ID, status: 'pending' };
     if (!this.journal.add(full)) console.warn('Could not persist the change record (storage full?)');
@@ -503,7 +659,7 @@ export class HouseholdStore {
       this.journal.remove(e.id);
       // Same ops, including the original baseChangeId, so the rules still reject it if the
       // other phone changed the record meanwhile — nothing newer is ever overwritten.
-      this.commit({ kind: e.kind, label: e.label, ops: e.ops, target: e.target, recovery: e.recovery });
+      this.commit({ kind: e.kind, label: e.label, ops: e.ops, target: e.target, targets: e.targets, recovery: e.recovery });
     }
   }
 
@@ -511,6 +667,7 @@ export class HouseholdStore {
   overlayHead(h: RecipeHead) {
     this.localOverlay.set(h.id, h);
     this.heads.set(h.id, h);
+    this.headsRev++;
     this.bump();
   }
 
@@ -532,11 +689,25 @@ export class HouseholdStore {
       }
       const outcome = await this.classifyRejection(entry);
       this.journal.update(id, outcome);
+      await this.refreshCells(entry);
       this.bump();
       return;
     }
     this.journal.update(id, { status: 'failed', error: err.message || err.code });
     this.bump();
+  }
+
+  /** Replaces optimistic meal cells with the server's current value after a rejection. */
+  private async refreshCells(entry: JournalEntry) {
+    if (entry.kind !== 'meal') return;
+    for (const t of targetsOf(entry)) {
+      const snap = await getDocFromServer(doc(this.db, t.path)).catch(() => null);
+      if (!snap) continue;
+      const id = t.path.split('/').pop()!;
+      const m = snap.exists() ? toMeal(id, snap.data(SNAP)) : null;
+      if (m) this.meals.set(id, m);
+      else this.meals.delete(id);
+    }
   }
 
   /** True when every document in the entry already holds exactly the values it wanted to write. */
@@ -569,12 +740,12 @@ export class HouseholdStore {
       }
       return { status: 'failed', error: 'The change was rejected and the current state could not be checked.' };
     }
-    if (entry.target) {
+    for (const t of targetsOf(entry)) {
       try {
-        const cur = await getDocFromServer(doc(this.db, entry.target.path));
+        const cur = await getDocFromServer(doc(this.db, t.path));
         const curChange = cur.exists() ? (cur.get('changeId') as string | undefined) ?? null : null;
-        if (curChange !== entry.target.baseChangeId) {
-          return { status: 'conflict', error: 'It was changed on the other phone before your change arrived.' };
+        if (curChange !== t.baseChangeId) {
+          return { status: 'conflict', error: 'It was changed on the other phone before your change arrived. Nothing was changed.' };
         }
       } catch {
         /* fall through */
@@ -594,7 +765,19 @@ export class HouseholdStore {
       await waitForPendingWrites(this.db);
       for (const e of stale) {
         if (e.kind === 'other' || !e.target) {
-          this.journal.remove(e.id);
+          // waitForPendingWrites finishing doesn't prove each write succeeded: compare every
+          // written field with the server. Never replayed automatically (the SDK owns the queue).
+          // Fields that a later change of ours overwrote can't be expected to match: skip documents
+          // this device wrote again afterwards (tracked even after those writes were confirmed),
+          // plus, for entries without a sequence number, fields written by later journal entries.
+          const later = new Set<string>();
+          const all = this.journal.all();
+          for (const o of all.slice(all.findIndex((x) => x.id === e.id) + 1)) for (const op of o.ops) for (const k of Object.keys(op.data)) later.add(`${op.path}|${k}`);
+          const ops = e.ops.filter((op) => !this.journal.supersededLocally(e, op.path));
+          const verdict = await this.compareOps(ops, later);
+          if (verdict === 'unknown') continue; // couldn't check — try again later
+          if (verdict === 'applied') this.journal.remove(e.id);
+          else this.journal.update(e.id, { status: 'uncertain', error: 'This offline change couldn’t be confirmed: it may have been rejected or replaced by a newer change from the other phone. Check the current value before applying it again.' });
           continue;
         }
         if (e.kind === 'recipe' && typeof e.recovery?.versionId === 'string') {
@@ -604,12 +787,21 @@ export class HouseholdStore {
           else this.journal.update(e.id, { status: 'conflict', error: 'Your offline recipe edit was not saved because the recipe changed on the other phone.' });
           continue;
         }
-        const cur = await getDocFromServer(doc(this.db, e.target.path)).catch(() => null);
-        if (cur === null) continue;
-        const c = cur.get('changeId');
-        const b = cur.get('baseChangeId');
-        if (c === e.target.changeId || b === e.target.changeId) this.journal.remove(e.id);
-        else this.journal.update(e.id, { status: 'conflict', error: 'Your offline change was not applied because the other phone changed this slot.' });
+        let unknown = false;
+        let applied = true;
+        for (const t of targetsOf(e)) {
+          const cur = await getDocFromServer(doc(this.db, t.path)).catch(() => null);
+          if (cur === null) {
+            unknown = true;
+            break;
+          }
+          const c = cur.get('changeId');
+          const b = cur.get('baseChangeId');
+          if (c !== t.changeId && b !== t.changeId) applied = false;
+        }
+        if (unknown) continue;
+        if (applied) this.journal.remove(e.id);
+        else this.journal.update(e.id, { status: 'conflict', error: 'Your offline change was not applied because the other phone changed this slot. Nothing was changed.' });
       }
     } finally {
       this.reconciling = false;
@@ -617,12 +809,30 @@ export class HouseholdStore {
     }
   }
 
+  /** 'applied' when every written field (except server timestamps) matches the server now. */
+  private async compareOps(ops: WriteOp[], skip: Set<string>): Promise<'applied' | 'differs' | 'unknown'> {
+    for (const op of ops) {
+      const cur = await getDocFromServer(doc(this.db, op.path)).catch(() => null);
+      if (cur === null) return 'unknown';
+      if (!cur.exists()) return 'differs';
+      // The other phone wrote this document after us: a normal concurrent edit (its newer value is
+      // what both phones now show), not a lost change — no review prompt.
+      const by = cur.get('updatedBy');
+      if (typeof by === 'string' && by !== this.uid) continue;
+      for (const [k, v] of Object.entries(op.data)) {
+        if (op.stamp.includes(k) || k === 'updatedBy' || skip.has(`${op.path}|${k}`)) continue;
+        if (JSON.stringify(cur.get(k) ?? null) !== JSON.stringify(v ?? null)) return 'differs';
+      }
+    }
+    return 'applied';
+  }
+
   /** Manual retry for failed/exhausted writes (never automatic — avoids retry storms). */
   retry(id: string): void {
     const e = this.journal.get(id);
     if (!e) return;
     this.journal.remove(id);
-    this.commit({ kind: e.kind, label: e.label, ops: e.ops, target: e.target, recovery: e.recovery });
+    this.commit({ kind: e.kind, label: e.label, ops: e.ops, target: e.target, targets: e.targets, recovery: e.recovery });
   }
 
   discard(id: string): void {
@@ -642,7 +852,7 @@ export class HouseholdStore {
     const entries = this.journal.all();
     const pending = entries.filter((e) => e.status === 'pending').length;
     const failed = entries.filter((e) => e.status === 'failed' || e.status === 'exhausted');
-    const conflicts = entries.filter((e) => e.status === 'conflict');
+    const conflicts = entries.filter((e) => e.status === 'conflict' || e.status === 'uncertain');
     const metaPending = [...this.meta.values()].some((m) => m.pending);
     const listenErr = [...this.meta.values()].find((m) => m.error && m.error !== 'unavailable');
     if (this.accessLost) return { state: 'failed', pending, detail: 'This account no longer has access.' };
@@ -656,6 +866,7 @@ export class HouseholdStore {
     }
     if (pending || metaPending) return { state: 'syncing', pending, detail: 'Sending changes…' };
     if ([...this.meta.values()].some((m) => !m.serverSeen && !m.error)) return { state: 'syncing', pending, detail: 'Loading the latest changes…' };
+    if ([...this.versionStatus.values()].some((v) => v === 'loading')) return { state: 'syncing', pending, detail: 'Loading planned recipes…' };
     return { state: 'synced', pending: 0, detail: 'Up to date.' };
   }
 

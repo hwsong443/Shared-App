@@ -1,10 +1,10 @@
-import { useState } from 'react';
-import { moveMeal, setMeal } from '../data/actions';
+import { useEffect, useState } from 'react';
+import { moveMeal, setMeal, type Undo } from '../data/actions';
+import { useCellResolution, type CellResolution } from '../data/cell';
 import { useStore, useUi } from '../data/context';
 import type { SlotView } from '../data/hooks';
-import { mealId } from '../data/paths';
 import { formatShort, isValidDateKey } from '../domain/dates';
-import { computeRequirements } from '../domain/shopping';
+import { requirementDiff, type Requirement } from '../domain/shopping';
 import type { RecipeVersion, Slot } from '../domain/types';
 import { formatAmount } from '../domain/units';
 import { Dialog, Stepper } from '../ui/components';
@@ -17,21 +17,12 @@ export function openPinned(view: SlotView) {
   navigate(`/recipes/${view.meal.recipeId}?v=${view.meal.versionId}&s=${view.meal.servings ?? ''}`);
 }
 
-/** Requirement differences between two versions at the planned servings. */
-function requirementDiff(oldV: RecipeVersion, newV: RecipeVersion, servings: number): string[] {
-  const req = (v: RecipeVersion) =>
-    new Map(computeRequirements([{ slot: 'lunch', recipeId: v.recipeId, recipeName: v.name, plannedServings: servings, baseServings: v.servings, ingredients: v.ingredients }]).map((a) => [a.key, a]));
-  const a = req(oldV);
-  const b = req(newV);
-  const out: string[] = [];
-  for (const [k, nb] of b) {
-    const na = a.get(k);
-    if (!na) out.push(`Add ${nb.label}${nb.total ? ` (${formatAmount(nb.total, nb.dimKey, { hideWhole: true })})` : ''}`);
-    else if (na.total && nb.total && !na.total.eq(nb.total)) out.push(`${nb.label}: ${formatAmount(na.total, na.dimKey, { hideWhole: true })} → ${formatAmount(nb.total, nb.dimKey, { hideWhole: true })}`);
-  }
-  for (const [k, na] of a) if (!b.has(k)) out.push(`Remove ${na.label}`);
-  if (oldV.name !== newV.name) out.unshift(`Renamed to “${newV.name}”`);
-  return out;
+/** Requirement differences between two versions at the planned servings, as readable lines. */
+function describeDiff(oldV: RecipeVersion, newV: RecipeVersion, servings: number): string[] {
+  const amount = (r: Requirement) => (r.total ? formatAmount(r.total, r.dimKey, { hideWhole: true }) : r.texts.join(', ') || 'as needed');
+  return requirementDiff(oldV, newV, servings).map((c) =>
+    c.kind === 'renamed' ? `Renamed to “${c.to}”` : c.kind === 'add' ? `Add ${c.label} (${amount(c.to)})` : c.kind === 'remove' ? `Remove ${c.label}` : `${c.label}: ${amount(c.from)} → ${amount(c.to)}`,
+  );
 }
 
 export function SlotMenu({ view, dateKey, open, onClose }: { view: SlotView; dateKey: string; open: boolean; onClose: () => void }) {
@@ -42,8 +33,23 @@ export function SlotMenu({ view, dateKey, open, onClose }: { view: SlotView; dat
   const [moveDate, setMoveDate] = useState(dateKey);
   const [moveSlot, setMoveSlot] = useState<Slot>(view.slot === 'lunch' ? 'dinner' : 'lunch');
   const [latest, setLatest] = useState<{ version: RecipeVersion; diff: string[] } | null>(null);
+  /** The destination revision the user confirmed against; a change re-opens review. */
+  const [shownDest, setShownDest] = useState<string | null | undefined>(undefined);
+  const [destNotice, setDestNotice] = useState<string | null>(null);
   const meal = view.meal;
   const title = view.version?.name ?? 'Meal';
+  const moving = mode === 'move' || mode === 'confirmMove';
+  const dest = useCellResolution(moving && isValidDateKey(moveDate) ? moveDate : null, moveSlot);
+  const destChange = dest.kind === 'occupied' || dest.kind === 'cleared' ? dest.changeId : dest.kind === 'absent' ? null : undefined;
+
+  // If the destination changes while the confirmation is visible, require a fresh review.
+  useEffect(() => {
+    if (mode === 'confirmMove' && shownDest !== undefined && destChange !== shownDest) {
+      setMode('move');
+      setShownDest(undefined);
+      setDestNotice('That slot was just changed on the other phone. Check it again before moving.');
+    }
+  }, [mode, shownDest, destChange]);
 
   const close = () => {
     setMode('menu');
@@ -53,11 +59,28 @@ export function SlotMenu({ view, dateKey, open, onClose }: { view: SlotView; dat
   const head = store.heads.get(meal.recipeId);
   const outdated = !!head && !head.deleted && head.currentVersionId !== meal.versionId;
 
-  const doMove = () => {
-    const undo = moveMeal(store, meal, moveDate, moveSlot);
+  const doMove = (resolved: CellResolution) => {
+    if (resolved.kind !== 'absent' && resolved.kind !== 'cleared' && resolved.kind !== 'occupied') return;
+    const undo: Undo = moveMeal(store, meal, {
+      dateKey: moveDate,
+      slot: moveSlot,
+      changeId: resolved.changeId,
+      choice: resolved.kind === 'occupied' ? resolved.choice : null,
+    });
     showToast(`Moved ${title} to ${formatShort(moveDate)} ${slotName(moveSlot)}`, undo);
     close();
   };
+  const destName = dest.kind === 'occupied' ? (store.versions.get(dest.choice.versionId)?.name ?? store.heads.get(dest.choice.recipeId)?.name ?? 'a meal') : '';
+  const destStatus =
+    dest.kind === 'loading'
+      ? 'Checking that slot…'
+      : dest.kind === 'unknown-offline'
+        ? 'That day isn’t saved on this phone, so it can’t be checked offline. Reconnect to move there.'
+        : dest.kind === 'error'
+          ? dest.message
+          : dest.kind === 'occupied'
+            ? `Has ${destName}${dest.cached ? ' (saved copy)' : ''}.`
+            : 'Empty.';
 
   return (
     <Dialog open={open} onClose={close} title={mode === 'menu' ? `${title} · ${slotName(view.slot)}` : mode === 'servings' ? 'Servings' : mode === 'latest' ? 'Use latest recipe' : 'Move meal'} className="sheet">
@@ -90,7 +113,7 @@ export function SlotMenu({ view, dateKey, open, onClose }: { view: SlotView; dat
                 onClick={async () => {
                   const nv = await store.ensureVersion(head.currentVersionId);
                   if (nv && view.version) {
-                    setLatest({ version: nv, diff: requirementDiff(view.version, nv, meal.servings ?? nv.servings) });
+                    setLatest({ version: nv, diff: describeDiff(view.version, nv, meal.servings ?? nv.servings) });
                     setMode('latest');
                   } else showToast('The latest version isn’t available offline.');
                 }}
@@ -150,11 +173,21 @@ export function SlotMenu({ view, dateKey, open, onClose }: { view: SlotView; dat
             <legend>Slot</legend>
             {(['lunch', 'dinner'] as Slot[]).map((s) => (
               <label key={s} className={moveSlot === s ? 'on' : ''}>
-                <input type="radio" name="slot" value={s} checked={moveSlot === s} onChange={() => setMoveSlot(s)} />
+                <input type="radio" name="slot" value={s} checked={moveSlot === s} onChange={() => (setMoveSlot(s), setDestNotice(null))} />
                 {s === 'lunch' ? 'Lunch' : 'Dinner'}
               </label>
             ))}
           </fieldset>
+          {destNotice && (
+            <p className="notice notice-warn" role="alert">
+              {destNotice}
+            </p>
+          )}
+          {isValidDateKey(moveDate) && !(moveDate === dateKey && moveSlot === view.slot) && (
+            <p className="muted-text" role="status" data-testid="move-dest-status" data-kind={dest.kind}>
+              {formatShort(moveDate)} {slotName(moveSlot)}: {destStatus}
+            </p>
+          )}
           <div className="dialog-actions">
             <button type="button" className="text-btn" onClick={() => setMode('menu')}>
               Back
@@ -162,11 +195,13 @@ export function SlotMenu({ view, dateKey, open, onClose }: { view: SlotView; dat
             <button
               type="button"
               className="pill-btn primary"
-              disabled={!isValidDateKey(moveDate) || (moveDate === dateKey && moveSlot === view.slot)}
+              disabled={!isValidDateKey(moveDate) || (moveDate === dateKey && moveSlot === view.slot) || !(dest.kind === 'absent' || dest.kind === 'cleared' || dest.kind === 'occupied')}
               onClick={() => {
-                const target = store.meals.get(mealId(moveDate, moveSlot));
-                if (target?.recipeId) setMode('confirmMove');
-                else doMove();
+                setDestNotice(null);
+                if (dest.kind === 'occupied') {
+                  setShownDest(dest.changeId);
+                  setMode('confirmMove');
+                } else doMove(dest);
               }}
             >
               Move
@@ -177,13 +212,13 @@ export function SlotMenu({ view, dateKey, open, onClose }: { view: SlotView; dat
       {mode === 'confirmMove' && (
         <div className="dialog-form">
           <p>
-            {formatShort(moveDate)} {slotName(moveSlot)} already has a meal. Replace it with {title}?
+            {formatShort(moveDate)} {slotName(moveSlot)} already has {destName}. Replace it with {title}?
           </p>
           <div className="dialog-actions">
-            <button type="button" className="text-btn" onClick={() => setMode('move')}>
+            <button type="button" className="text-btn" onClick={() => (setMode('move'), setShownDest(undefined))}>
               Back
             </button>
-            <button type="button" className="pill-btn primary" onClick={doMove}>
+            <button type="button" className="pill-btn primary" disabled={destChange !== shownDest} onClick={() => doMove(dest)}>
               Replace
             </button>
           </div>

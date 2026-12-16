@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useStore, useToday, useUi } from '../data/context';
 import { useDay, useMealsRange } from '../data/hooks';
 import { mealId } from '../data/paths';
@@ -10,6 +10,7 @@ import {
   formatMonth,
   formatWeekday,
   formatWeekdayShort,
+  isValidDateKey,
   keyToUtc,
   monthGrid,
   monthOf,
@@ -19,6 +20,7 @@ import {
 import { Dialog, PageTitle, RoundButton, Unavailable } from '../ui/components';
 import { IconCalendar, IconChevronDown, IconChevronLeft, IconChevronRight } from '../ui/icons';
 import { useLayout } from '../ui/layout';
+import { navigate, useLocation } from '../ui/router';
 import { DayMeals, ShoppingLink } from './DayParts';
 
 export function Plan() {
@@ -26,6 +28,14 @@ export function Plan() {
   const layout = useLayout();
   const today = useToday();
   const { selectedDate, setSelectedDate } = useUi();
+  const { query } = useLocation();
+  // Deep links such as /plan?d=2026-12-16 (e.g. "Review" after a refused Undo) select that date.
+  const linked = query.get('d');
+  useEffect(() => {
+    if (linked && isValidDateKey(linked) && linked !== selectedDate) setSelectedDate(linked);
+    if (linked) navigate('/plan', { replace: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [linked]);
   const view = useDay(selectedDate);
   const [chooser, setChooser] = useState(false);
   const unavailable = view.availability === 'unavailable';
@@ -172,7 +182,9 @@ export function MonthCalendar({ selected, onSelect, today }: { selected: string;
   const store = useStore();
   const [view, setView] = useState(() => monthOf(selected));
   useEffect(() => setView(monthOf(selected)), [selected]);
-  const weeks = monthGrid(view.year, view.month);
+  // 8c: the grid and base accessible labels depend only on the displayed month.
+  const weeks = useMemo(() => monthGrid(view.year, view.month), [view.year, view.month]);
+  const labels = useMemo(() => new Map(weeks.flat().map((d) => [d.key, formatAccessible(d.key)])), [weeks]);
   useMealsRange(weeks[0]![0]!.key, weeks.at(-1)![6]!.key);
   const go = (delta: number) => setView(addMonths(view.year, view.month, delta));
   return (
@@ -210,7 +222,7 @@ export function MonthCalendar({ selected, onSelect, today }: { selected: string;
                       className={`cal-day${d.inMonth ? '' : ' out'}${d.key === selected ? ' selected' : ''}${d.key === today ? ' today' : ''}`}
                       aria-pressed={d.key === selected}
                       aria-current={d.key === today ? 'date' : undefined}
-                      aria-label={`${formatAccessible(d.key)}${planned.length ? `, ${planned.join(' and ')} planned` : ''}`}
+                      aria-label={`${labels.get(d.key)}${planned.length ? `, ${planned.join(' and ')} planned` : ''}`}
                       onClick={() => onSelect(d.key)}
                     >
                       {d.day}

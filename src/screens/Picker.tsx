@@ -1,9 +1,10 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { setMeal } from '../data/actions';
 import { useStore, useUi } from '../data/context';
 import { useDay, useLibrary } from '../data/hooks';
 import { formatShort } from '../domain/dates';
-import { matchesSearch } from '../domain/recipe';
+import { filterHeads } from '../domain/recipe';
+import { mealId } from '../data/paths';
 import type { Slot } from '../domain/types';
 import { Dialog, Meta, PageTitle, Stepper } from '../ui/components';
 import { IconCalendar, IconCheck, IconClose, IconPlus, IconSearch } from '../ui/icons';
@@ -17,28 +18,53 @@ export function Picker({ slot }: { slot: Slot }) {
   const { heads } = useLibrary();
   const view = useDay(selectedDate, { shopping: false });
   const [q, setQ] = useState('');
-  const [selected, setSelected] = useState<string | null>(null);
+  /** The chosen recipe AND the exact version it was chosen at. */
+  const [selected, setSelectedState] = useState<{ id: string; versionId: string } | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [servings, setServings] = useState(2);
-  const [confirm, setConfirm] = useState(false);
-  const shown = heads.filter((h) => matchesSearch(h, q));
+  /** Revision of the occupied slot as shown in the confirmation; null = none shown. */
+  const [confirm, setConfirm] = useState<{ shownChangeId: string } | null>(null);
+  const shown = filterHeads(heads, q);
+  const selectedHead = selected ? store.heads.get(selected.id) : undefined;
+
+  // The other phone may delete or edit the chosen recipe while the picker is open.
+  useEffect(() => {
+    if (!selected) return;
+    if (!selectedHead || selectedHead.deleted) {
+      setSelectedState(null);
+      setNotice('That recipe was just deleted on the other phone, so it’s no longer selected.');
+    } else if (selectedHead.currentVersionId !== selected.versionId) {
+      setSelectedState(null);
+      setNotice(`“${selectedHead.name}” was just edited on the other phone. Check it and select it again.`);
+    }
+  }, [selected, selectedHead]);
   const slotLabel = slot === 'lunch' ? 'Lunch' : 'Dinner';
   const existing = view.slots[slot];
   const grid = layout !== 'phone' && layout !== 'folded';
 
   const close = () => back('/plan');
-  const add = () => {
-    const head = selected ? store.heads.get(selected) : undefined;
-    if (!head) return;
-    const undo = setMeal(store, selectedDate, slot, { recipeId: head.id, versionId: head.currentVersionId, servings }, `Add ${head.name} to ${slot}`);
+  const valid = () => !!selected && !!selectedHead && !selectedHead.deleted && selectedHead.currentVersionId === selected.versionId;
+  const add = (expected?: string | null) => {
+    if (!valid() || !selected || !selectedHead) return;
+    const head = selectedHead;
+    const undo = setMeal(store, selectedDate, slot, { recipeId: head.id, versionId: selected.versionId, servings }, `Add ${head.name} to ${slot}`, expected);
     void store.ensureVersion(head.currentVersionId);
     showToast(`Added ${head.name} to ${slot}`, undo);
     close();
   };
   const submit = () => {
-    if (!selected) return;
-    if (existing.meal) setConfirm(true);
+    if (!valid()) return;
+    if (existing.meal) setConfirm({ shownChangeId: existing.meal.changeId });
     else add();
   };
+  // If the occupied slot changes while the confirmation is visible, require a fresh review.
+  const currentChange = store.meals.get(mealId(selectedDate, slot))?.changeId;
+  useEffect(() => {
+    if (confirm && currentChange !== confirm.shownChangeId) {
+      setConfirm(null);
+      setNotice('That slot was just changed on the other phone. Check it before adding.');
+    }
+  }, [confirm, currentChange]);
 
   return (
     <div className={`page picker picker-${layout}`} data-testid="picker">
@@ -53,6 +79,11 @@ export function Picker({ slot }: { slot: Slot }) {
           <IconClose />
         </button>
       </header>
+      {notice && (
+        <p className="notice notice-warn" role="alert" data-testid="picker-notice">
+          {notice}
+        </p>
+      )}
       <label className="search">
         <IconSearch size={20} />
         <span className="visually-hidden">Search recipes</span>
@@ -73,14 +104,15 @@ export function Picker({ slot }: { slot: Slot }) {
         <fieldset className={`pick-list${grid ? ' grid' : ''}`}>
           <legend className="visually-hidden">Recipe for {slotLabel.toLowerCase()} on {formatShort(selectedDate)}</legend>
           {shown.map((h) => (
-            <label key={h.id} className={`pick-row${selected === h.id ? ' selected' : ''}`} data-testid="pick-row">
+            <label key={h.id} className={`pick-row${selected?.id === h.id ? ' selected' : ''}`} data-testid="pick-row">
               <input
                 type="radio"
                 name="recipe"
                 value={h.id}
-                checked={selected === h.id}
+                checked={selected?.id === h.id}
                 onChange={() => {
-                  setSelected(h.id);
+                  setSelectedState({ id: h.id, versionId: h.currentVersionId });
+                  setNotice(null);
                   setServings(h.servings);
                 }}
               />
@@ -101,20 +133,28 @@ export function Picker({ slot }: { slot: Slot }) {
           <span>Servings</span>
           <Stepper value={servings} onChange={setServings} label="Servings" />
         </div>
-        <button type="button" className="pill-btn primary" disabled={!selected} onClick={submit} data-testid="add-to-slot">
+        <button type="button" className="pill-btn primary" disabled={!valid()} onClick={submit} data-testid="add-to-slot">
           <IconPlus size={20} /> Add to {slot}
         </button>
       </div>
       <Dialog
-        open={confirm}
-        onClose={() => setConfirm(false)}
+        open={!!confirm}
+        onClose={() => setConfirm(null)}
         title={`Replace ${existing.version?.name ?? 'this meal'}?`}
         actions={
           <>
-            <button type="button" className="text-btn" onClick={() => setConfirm(false)}>
+            <button type="button" className="text-btn" onClick={() => setConfirm(null)}>
               Cancel
             </button>
-            <button type="button" className="pill-btn primary" onClick={() => (setConfirm(false), add())}>
+            <button
+              type="button"
+              className="pill-btn primary"
+              onClick={() => {
+                const shownId = confirm?.shownChangeId;
+                setConfirm(null);
+                add(shownId);
+              }}
+            >
               Replace
             </button>
           </>

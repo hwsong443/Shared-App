@@ -9,7 +9,21 @@ function emit() {
   listeners.forEach((l) => l());
 }
 
-if (typeof window !== 'undefined') window.addEventListener('popstate', emit);
+/**
+ * Browser Back/Forward (and iOS swipe-back) can't be vetoed reliably, so screens with unsaved work
+ * get told BEFORE the route changes (and the screen unmounts) to keep a recoverable draft.
+ */
+const popObservers = new Set<() => void>();
+export function addPopObserver(o: () => void): () => void {
+  popObservers.add(o);
+  return () => popObservers.delete(o);
+}
+
+if (typeof window !== 'undefined')
+  window.addEventListener('popstate', () => {
+    [...popObservers].forEach((o) => o());
+    emit();
+  });
 
 /** Guards (e.g. a dirty editor) can veto navigation. */
 type Guard = (to: string) => boolean;

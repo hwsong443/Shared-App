@@ -22,8 +22,6 @@ const path = {
   household: () => P,
 };
 
-export type Undo = () => void;
-
 // ---------- recipes ----------
 
 export interface SaveResult {
@@ -100,7 +98,9 @@ export function deleteRecipe(store: HouseholdStore, head: RecipeHead): Undo {
   store.commit({ kind: 'recipe', label: `Delete “${head.name}”`, ops, target: { path: path.recipe(head.id), changeId, baseChangeId: head.changeId } });
   const deletedHead = { ...head, deleted: true, deletedAtMs: Date.now(), changeId };
   store.overlayHead(deletedHead);
-  return () => restoreRecipe(store, deletedHead);
+  return () => {
+    restoreRecipe(store, deletedHead);
+  };
 }
 
 export function restoreRecipe(store: HouseholdStore, head: RecipeHead): Undo {
@@ -108,7 +108,9 @@ export function restoreRecipe(store: HouseholdStore, head: RecipeHead): Undo {
   store.commit({ kind: 'recipe', label: `Restore “${head.name}”`, ops, target: { path: path.recipe(head.id), changeId, baseChangeId: head.changeId } });
   const restored = { ...head, deleted: false, deletedAtMs: null, changeId };
   store.overlayHead(restored);
-  return () => deleteRecipe(store, restored);
+  return () => {
+    deleteRecipe(store, restored);
+  };
 }
 
 export function setFavourite(store: HouseholdStore, recipeId: string, favourite: boolean): void {
@@ -128,70 +130,153 @@ export interface MealChoice {
   servings: number;
 }
 
-function mealOp(store: HouseholdStore, dateKey: string, slot: Slot, choice: MealChoice | null, base: Meal | undefined) {
-  const id = mealId(dateKey, slot);
-  const changeId = newId();
-  const data = {
-    id,
-    dateKey,
-    slot,
-    recipeId: choice?.recipeId ?? null,
-    versionId: choice?.versionId ?? null,
-    servings: choice?.servings ?? null,
-    changeId,
-    baseChangeId: base?.changeId ?? null,
-    updatedBy: store.uid,
-    schemaVersion: SCHEMA_VERSION,
-  };
-  const op: WriteOp = { path: path.meal(id), data, merge: false, stamp: ['updatedAt'] };
-  const meal: Meal = { id, dateKey, slot, recipeId: data.recipeId, versionId: data.versionId, servings: data.servings, changeId, updatedBy: store.uid, updatedAtMs: Date.now() };
-  return { op, meal, changeId, baseChangeId: data.baseChangeId };
+/** Outcome of tapping Undo: done, refused because a cell changed since, or already used. */
+export type UndoResult = { kind: 'done' } | { kind: 'refused'; message: string; dateKey: string } | { kind: 'already' };
+export type Undo = () => UndoResult | void;
+
+export interface CellRef {
+  dateKey: string;
+  slot: Slot;
 }
 
-/** Sets (or clears, with null) one slot. Returns an Undo that restores the previous state. */
-export function setMeal(store: HouseholdStore, dateKey: string, slot: Slot, choice: MealChoice | null, label: string): Undo {
-  const base = store.meals.get(mealId(dateKey, slot));
-  const { op, meal, changeId, baseChangeId } = mealOp(store, dateKey, slot, choice, base);
-  store.commit({ kind: 'meal', label, ops: [op], target: { path: op.path, changeId, baseChangeId }, recovery: { dateKey, slot, choice } });
-  store.meals.set(meal.id, meal);
+/** A cell's state by value. `changeId` null means no document exists (logically empty). */
+export interface CellSnapshot extends CellRef {
+  choice: MealChoice | null;
+  changeId: string | null;
+}
+
+interface CellWrite extends CellRef {
+  choice: MealChoice | null;
+  /** The revision this write is based on; the rules reject it if the cell has changed. */
+  expected: string | null;
+}
+
+export function choiceOf(m: Meal | undefined): MealChoice | null {
+  return m?.recipeId && m.versionId && m.servings ? { recipeId: m.recipeId, versionId: m.versionId, servings: m.servings } : null;
+}
+
+export function snapshotCell(store: HouseholdStore, cell: CellRef): CellSnapshot {
+  const m = store.meals.get(mealId(cell.dateKey, cell.slot));
+  return { ...cell, choice: choiceOf(m), changeId: m?.changeId ?? null };
+}
+
+const cellLabel = (c: CellRef) => `${c.dateKey} ${c.slot}`;
+
+/**
+ * Writes one or more cells in ONE batch, each with a fresh change ID and its own expected
+ * base revision, so either every cell changes or none does (also when replayed offline).
+ * Cleared cells keep a tombstone (recipeId null) so later writes stay conditional.
+ */
+function writeCells(store: HouseholdStore, writes: CellWrite[], label: string, recovery: Record<string, unknown>): Record<string, string> {
+  const produced: Record<string, string> = {};
+  const ops: WriteOp[] = [];
+  const targets: { path: string; changeId: string; baseChangeId: string | null }[] = [];
+  const optimistic: Meal[] = [];
+  for (const w of writes) {
+    const id = mealId(w.dateKey, w.slot);
+    const changeId = newId();
+    produced[id] = changeId;
+    const data = {
+      id,
+      dateKey: w.dateKey,
+      slot: w.slot,
+      recipeId: w.choice?.recipeId ?? null,
+      versionId: w.choice?.versionId ?? null,
+      servings: w.choice?.servings ?? null,
+      changeId,
+      baseChangeId: w.expected,
+      updatedBy: store.uid,
+      schemaVersion: SCHEMA_VERSION,
+    };
+    ops.push({ path: path.meal(id), data, merge: false, stamp: ['updatedAt'] });
+    targets.push({ path: path.meal(id), changeId, baseChangeId: w.expected });
+    optimistic.push({ id, dateKey: w.dateKey, slot: w.slot, recipeId: data.recipeId, versionId: data.versionId, servings: data.servings, changeId, updatedBy: store.uid, updatedAtMs: Date.now() });
+  }
+  store.commit({ kind: 'meal', label, ops, target: targets[targets.length - 1], targets, recovery: { ...recovery, produced } });
+  for (const m of optimistic) store.meals.set(m.id, m);
   store.bump();
-  const previous: MealChoice | null = base?.recipeId && base.versionId && base.servings ? { recipeId: base.recipeId, versionId: base.versionId, servings: base.servings } : null;
-  return () => setMeal(store, dateKey, slot, previous, `Undo: ${label}`);
+  return produced;
 }
 
 /**
- * Moves a meal to another date/slot atomically: both halves in one batch, each checked
- * against its own change token, so a move can never half-apply or duplicate.
+ * Builds a one-shot Undo that restores every cell to its original value, conditional on each
+ * cell still holding exactly the revision our operation produced. A newer remote edit is never
+ * overwritten: the Undo is refused locally if we already know, and rejected by the rules otherwise.
  */
-export function moveMeal(store: HouseholdStore, from: Meal, toDate: string, toSlot: Slot): Undo {
-  if (!from.recipeId || !from.versionId || !from.servings) return () => {};
-  const target = store.meals.get(mealId(toDate, toSlot));
-  const choice = { recipeId: from.recipeId, versionId: from.versionId, servings: from.servings };
-  const a = mealOp(store, from.dateKey, from.slot, null, from);
-  const b = mealOp(store, toDate, toSlot, choice, target);
-  store.commit({
-    kind: 'meal',
-    label: 'Move meal',
-    ops: [a.op, b.op],
-    target: { path: b.op.path, changeId: b.changeId, baseChangeId: b.baseChangeId },
-    recovery: { dateKey: toDate, slot: toSlot, choice },
-  });
-  store.meals.set(a.meal.id, a.meal);
-  store.meals.set(b.meal.id, b.meal);
-  store.bump();
+function makeUndo(store: HouseholdStore, label: string, before: CellSnapshot[], produced: Record<string, string>): Undo {
+  let used = false;
   return () => {
-    const moved = store.meals.get(b.meal.id);
-    if (moved) moveMeal(store, moved, from.dateKey, from.slot);
+    if (used) return { kind: 'already' };
+    used = true;
+    for (const b of before) {
+      const id = mealId(b.dateKey, b.slot);
+      const cur = store.meals.get(id);
+      if (cur && cur.changeId !== produced[id]) {
+        return { kind: 'refused', message: `Not undone: ${cellLabel(b)} was changed on the other phone. Check the plan.`, dateKey: b.dateKey };
+      }
+    }
+    writeCells(
+      store,
+      before.map((b) => ({ dateKey: b.dateKey, slot: b.slot, choice: b.choice, expected: produced[mealId(b.dateKey, b.slot)] ?? null })),
+      `Undo: ${label}`,
+      { type: 'undo', cells: before },
+    );
+    return { kind: 'done' };
   };
+}
+
+/**
+ * Sets (or clears, with null) one slot based on the revision the user saw (`expected`,
+ * defaulting to the locally known one). Used for add, replace, servings, latest version and remove.
+ */
+export function setMeal(store: HouseholdStore, dateKey: string, slot: Slot, choice: MealChoice | null, label: string, expected?: string | null): Undo {
+  const before = snapshotCell(store, { dateKey, slot });
+  const base = expected === undefined ? before.changeId : expected;
+  const produced = writeCells(store, [{ dateKey, slot, choice, expected: base }], label, { type: 'set', dateKey, slot, choice, before });
+  return makeUndo(store, label, [{ ...before, changeId: base }], produced);
+}
+
+export interface MoveTarget extends CellRef {
+  /** The destination exactly as resolved and shown to the user. */
+  changeId: string | null;
+  choice: MealChoice | null;
+}
+
+/**
+ * Moves a meal atomically: the source is cleared and the destination set in one batch, each
+ * conditional on the revision the user saw. Purchases and manual extras stay on their dates.
+ */
+export function moveMeal(store: HouseholdStore, from: Meal, to: MoveTarget): Undo {
+  const choice = choiceOf(from);
+  if (!choice) return () => ({ kind: 'already' });
+  if (from.dateKey === to.dateKey && from.slot === to.slot) return () => ({ kind: 'already' });
+  const source: CellSnapshot = { dateKey: from.dateKey, slot: from.slot, choice, changeId: from.changeId };
+  const dest: CellSnapshot = { dateKey: to.dateKey, slot: to.slot, choice: to.choice, changeId: to.changeId };
+  const produced = writeCells(
+    store,
+    [
+      { dateKey: source.dateKey, slot: source.slot, choice: null, expected: source.changeId },
+      { dateKey: dest.dateKey, slot: dest.slot, choice, expected: dest.changeId },
+    ],
+    'Move meal',
+    { type: 'move', source, dest, choice },
+  );
+  return makeUndo(store, 'Move meal', [source, dest], produced);
 }
 
 // ---------- shopping ----------
 
+/**
+ * Per-day state for a generated row. The optimistic in-memory view is the complete row; the remote
+ * write is a SPARSE patch with only the fields the user changed (plus identity and author), so two
+ * phones editing different fields of a brand-new row both survive, whichever arrives first.
+ * Absent fields read as defaults (purchased/adjust null, checked/excluded false). Explicit resets
+ * (null/false) are always sent.
+ */
 function itemOp(store: HouseholdStore, dateKey: string, key: string, patch: Record<string, unknown>): WriteOp {
   const id = itemDocId(dateKey, key);
   const existing = store.items.get(id);
-  // Full desired document (independent row); fields not in the patch keep their current value.
-  const data = {
+  const view = {
     id,
     dateKey,
     key,
@@ -200,14 +285,9 @@ function itemOp(store: HouseholdStore, dateKey: string, key: string, patch: Reco
     adjust: existing?.adjust ?? null,
     excluded: existing?.excluded ?? false,
     ...patch,
-    updatedBy: store.uid,
   };
-  store.items.set(id, { id, dateKey, key, purchased: data.purchased as string | null, checked: data.checked as boolean, adjust: data.adjust as string | null, excluded: data.excluded as boolean });
-  // merge:true writes only the explicit fields we set; the other phone's concurrent change to a
-  // different field of the same row survives.
-  const fields: Record<string, unknown> = { id, dateKey, key, ...patch, updatedBy: store.uid };
-  if (!existing) Object.assign(fields, { purchased: data.purchased, checked: data.checked, adjust: data.adjust, excluded: data.excluded });
-  return { path: path.item(id), data: fields, merge: true, stamp: ['updatedAt'] };
+  store.setItem({ id, dateKey, key, purchased: view.purchased as string | null, checked: view.checked as boolean, adjust: view.adjust as string | null, excluded: view.excluded as boolean });
+  return { path: path.item(id), data: { id, dateKey, key, ...patch, updatedBy: store.uid }, merge: true, stamp: ['updatedAt'] };
 }
 
 export function setItemState(store: HouseholdStore, dateKey: string, key: string, patch: Record<string, unknown>, label: string): void {
@@ -227,13 +307,13 @@ export function excludeRow(store: HouseholdStore, dateKey: string, row: Generate
 export function addExtra(store: HouseholdStore, dateKey: string, fields: Pick<Extra, 'name' | 'qty' | 'unit' | 'text'>): string {
   const id = newId();
   const data = { id, dateKey, ...fields, purchased: false, deleted: false, createdBy: store.uid, updatedBy: store.uid };
-  store.extras.set(id, { id, dateKey, ...fields, purchased: false, deleted: false, createdAtMs: Date.now() });
+  store.setExtra({ id, dateKey, ...fields, purchased: false, deleted: false, createdAtMs: Date.now() });
   store.commit({ kind: 'other', label: `Add ${fields.name}`, ops: [{ path: path.extra(id), data, merge: false, stamp: ['createdAt', 'updatedAt'] }] });
   return id;
 }
 
 export function updateExtra(store: HouseholdStore, extra: Extra, patch: Partial<Pick<Extra, 'name' | 'qty' | 'unit' | 'text' | 'purchased' | 'deleted'>>, label: string): void {
-  store.extras.set(extra.id, { ...extra, ...patch });
+  store.setExtra({ ...extra, ...patch });
   store.commit({
     kind: 'other',
     label,

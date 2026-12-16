@@ -168,9 +168,11 @@ service cloud.firestore {
             && isDateKey(d.dateKey)
             && iid.matches('^' + d.dateKey + '~.{1,700}$')
             && isText(d.key, 3, 260)
-            && isCanonical(d.purchased, false)
-            && isCanonical(d.adjust, true)
-            && d.checked is bool && d.excluded is bool
+            // Sparse: a field may be absent (read as null/false); any present value is validated.
+            && (!('purchased' in d) || isCanonical(d.purchased, false))
+            && (!('adjust' in d) || isCanonical(d.adjust, true))
+            && (!('checked' in d) || d.checked is bool)
+            && (!('excluded' in d) || d.excluded is bool)
             && stamped(d);
         }
         allow read: if hid == 'shared' && isMember();

@@ -1,11 +1,12 @@
 #!/usr/bin/env node
+/* global history, dispatchEvent, PopStateEvent, document -- used inside page.evaluate callbacks */
 // Ten-year workload against DISPOSABLE local emulator data only. Started by `npm run test:scale`.
-import { spawn } from 'node:child_process';
 import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { DEMO_USERS } from '../../fixtures/demo-data.mjs';
 import { assertDemoTarget, clearAuth, clearFirestore, commit, createUser, waitFor } from '../emulator-rest.mjs';
 import { householdDocs } from '../seed.mjs';
 import { generate, projectStorage, DAYS } from './generate.mjs';
+import { runTool, spawnTool } from '../spawn-tool.mjs';
 
 const arg = (n, d) => (process.argv.includes(`--${n}`) ? process.argv[process.argv.indexOf(`--${n}`) + 1] : d);
 const projectId = arg('project', 'demo-meal-planner-scale');
@@ -35,8 +36,8 @@ console.info('Seeded:', report.measured.seed);
 
 // Build and serve the app against the scale emulators.
 const env = { ...process.env, VITE_FIREBASE_PROJECT_ID: projectId };
-await new Promise((res, rej) => spawn('npx', ['vite', 'build', '--mode', 'test', '--outDir', 'dist-test'], { stdio: 'inherit', env }).on('exit', (c) => (c === 0 ? res() : rej(new Error('build failed')))));
-const server = spawn('npx', ['vite', 'preview', '--mode', 'test', '--outDir', 'dist-test', '--port', '4175', '--strictPort'], { stdio: 'ignore', env });
+await runTool('vite', 'vite', ['build', '--mode', 'test', '--outDir', 'dist-test'], { stdio: 'inherit', env });
+const server = spawnTool('vite', 'vite', ['preview', '--mode', 'test', '--outDir', 'dist-test', '--port', '4175', '--strictPort'], { stdio: 'ignore', env });
 await waitFor('http://localhost:4175/');
 
 const { chromium } = await import('@playwright/test');
@@ -56,23 +57,40 @@ try {
     const s = globalThis.__mpDebug;
     return s ? { meals: s.meals.size, items: s.items.size, versionsLoaded: s.versions.size, heads: s.heads.size, readsCounted: s.localUsage().reads } : null;
   });
-  report.measured.afterOpeningToday = await snapshot();
+  const need = async (label) => {
+    const v = await snapshot();
+    if (!v) throw new Error(`Debug data missing at “${label}” (demo/test build expected).`);
+    return v;
+  };
+  report.measured.afterOpeningToday = await need('after opening Today');
   t0 = t();
   await page.reload();
   await page.getByTestId('bought-count').first().waitFor({ timeout: 60_000 });
   report.measured.warmReloadToTodayMs = Math.round(t() - t0);
-  const before = await snapshot();
-  await page.goto('http://localhost:4175/plan?d=2021-06-15');
+  const before = await need('after warm reload');
+  // In-app navigation to a historic day (no reload), measured separately from a deep link.
+  t0 = t();
+  await page.evaluate(() => { history.pushState({ inApp: true }, '', '/plan?d=2021-06-15'); dispatchEvent(new PopStateEvent('popstate')); });
   await page.getByTestId('plan').waitFor();
   await page.getByTestId('meal-dinner').getByText(/Recipe \d+/).waitFor({ timeout: 60_000 });
-  const after = await snapshot();
+  report.measured.inAppHistoricDayMs = Math.round(t() - t0);
+  const after = await need('after opening a historic day');
+  t0 = t();
+  await page.goto('http://localhost:4175/plan?d=2021-06-16');
+  await page.getByTestId('meal-dinner').getByText(/Recipe \d+/).waitFor({ timeout: 60_000 });
+  report.measured.deepLinkHistoricDayMs = Math.round(t() - t0);
   report.measured.openingOneHistoricDay = { mealsInMemoryBefore: before?.meals, mealsInMemoryAfter: after?.meals, readsDelta: (after?.readsCounted ?? 0) - (before?.readsCounted ?? 0), note: 'Meals loaded are bounded to the visible week/month, not the ten-year archive.' };
   if ((after?.meals ?? 0) > 120) throw new Error(`Opening a date loaded ${after.meals} meals — listener scope is not bounded.`);
+  const preOffline = await need('before going offline');
   await ctx.setOffline(true);
-  await page.waitForTimeout(1000);
+  await page.getByTestId('sync-badge').first().waitFor();
+  await page.waitForFunction(() => /offline|unavailable/.test(document.querySelector('[data-testid=sync-badge]')?.getAttribute('data-state') ?? ''), null, { timeout: 30_000 });
   await ctx.setOffline(false);
-  await page.waitForTimeout(3000);
-  report.measured.afterReconnect = await snapshot();
+  await page.waitForFunction(() => document.querySelector('[data-testid=sync-badge]')?.getAttribute('data-state') === 'synced', null, { timeout: 120_000 });
+  const reconnected = await need('after reconnect');
+  report.measured.afterReconnect = { ...reconnected, readsDelta: reconnected.readsCounted - preOffline.readsCounted };
+  // Convergence: the meals in memory must match the server for the visible week, and reconnect reads stay bounded.
+  if (reconnected.readsCounted - preOffline.readsCounted > 2_000) report.problems.push(`Reconnect read ${reconnected.readsCounted - preOffline.readsCounted} documents (expected a bounded delta).`);
   report.simulated.push('Reconnect simulated with Playwright setOffline (not a real radio).');
   report.measured.localStorageEstimate = await page.evaluate(async () => (await navigator.storage.estimate()).usage ?? null);
 
@@ -80,18 +98,36 @@ try {
   // Backup of the full ten-year history (capped so a slow emulator can't hang the run).
   await page.goto('http://localhost:4175/settings/backup');
   t0 = t();
-  const budgetMs = Number(process.env.MP_EXPORT_BUDGET_MS ?? 480_000);
-  const [dl] = await Promise.all([page.waitForEvent('download', { timeout: budgetMs }).catch(() => null), page.getByTestId('export').click()]);
+  const budgetMs = Number(process.env.MP_EXPORT_BUDGET_MS ?? 900_000);
+  // The export pauses at a per-run read budget (it protects the free daily quota); resume until done.
+  let resumes = 0;
+  let dl = null;
+  const download = page.waitForEvent('download', { timeout: budgetMs }).catch(() => null);
+  await page.getByTestId('export').click();
+  const deadline = Date.now() + budgetMs;
+  while (!dl && Date.now() < deadline) {
+    const outcome = await Promise.race([
+      download.then((d) => ({ d })),
+      page.getByTestId('export-resume').waitFor({ timeout: Math.max(1, deadline - Date.now()) }).then(() => ({ resume: true })).catch(() => ({})),
+    ]);
+    if (outcome.d) dl = outcome.d;
+    else if (outcome.resume) {
+      resumes++;
+      await page.getByTestId('export-resume').click();
+      await page.getByTestId('export-resume').waitFor({ state: 'detached', timeout: 30_000 });
+    } else break;
+  }
+  if (!dl) dl = await Promise.race([download, new Promise((r) => setTimeout(() => r(null), 1000))]);
   if (!dl) {
-    const progress = await page.getByRole('status').filter({ hasText: 'Downloading' }).first().textContent().catch(() => null);
-    report.measured.backupExport = { finished: false, budgetSeconds: budgetMs / 1000, lastProgress: progress };
-    report.problems.push('Full ten-year export did not finish within the time budget against the local emulator; see lastProgress.');
+    const message = await page.getByTestId('backup-message').textContent().catch(() => null);
+    report.measured.backupExport = { finished: false, budgetSeconds: budgetMs / 1000, resumes, lastMessage: message };
+    report.problems.push('Full ten-year export did not finish within the time budget against the local emulator.');
     save();
     throw new Error('export budget exceeded');
   }
   const path = await dl.path();
   const size = readFileSync(path).length;
-  report.measured.backupExport = { finished: true, seconds: +((t() - t0) / 1000).toFixed(1), MiB: +(size / 2 ** 20).toFixed(1) };
+  report.measured.backupExport = { finished: true, seconds: +((t() - t0) / 1000).toFixed(1), MiB: +(size / 2 ** 20).toFixed(1), resumesAtReadBudget: resumes };
   save();
 
   // Resumable import: interrupt the scan with a reload and confirm it continues from its checkpoint.
@@ -100,7 +136,9 @@ try {
   await page.reload();
   await page.getByTestId('import-file').setInputFiles(path);
   const firstProgress = await page.getByText(/Checking existing data: [\d,]+/).first().textContent({ timeout: 120_000 });
-  report.measured.importResume = { firstProgressAfterReload: firstProgress, note: 'A value above 300 shows the scan resumed from its IndexedDB checkpoint rather than restarting.' };
+  const resumedAt = Number((firstProgress ?? '').replace(/[^\d]/g, '').slice(0, 7));
+  report.measured.importResume = { firstProgressAfterReload: firstProgress, resumedFromCheckpoint: resumedAt > 300 };
+  if (!(resumedAt > 300)) report.problems.push(`Import scan did not resume from its checkpoint (first progress ${firstProgress}).`);
   report.simulated.push('Interruption simulated by reloading the page mid-scan.');
 } catch (e) {
   report.problems.push(String(e.message ?? e));

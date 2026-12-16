@@ -2,7 +2,7 @@
 // npm run dev:local      → emulators + demo seed + Vite dev server (live reload) on :5173
 // npm run preview:local  → emulators + demo seed + built, installable PWA on :4173 (offline test target)
 // npm run demo:reset     → deletes the saved demo emulator data (demo only, asks first)
-import { spawn } from 'node:child_process';
+import { spawnTool } from './spawn-tool.mjs';
 import { existsSync, rmSync } from 'node:fs';
 import { createInterface } from 'node:readline/promises';
 import { DEMO_USERS, FIXTURE_DATE } from '../fixtures/demo-data.mjs';
@@ -30,8 +30,11 @@ if (process.argv.includes('--reset-demo')) {
 checkJava();
 
 const children = [];
-const run = (cmd, args, opts = {}) => {
-  const c = spawn(cmd, args, { stdio: 'inherit', ...opts });
+const TOOLS = { firebase: ['firebase-tools', 'firebase'], vite: ['vite', 'vite'] };
+const run = (tool, args, opts = {}) => {
+  const [pkg, bin] = TOOLS[tool];
+  const c = spawnTool(pkg, bin, args, { stdio: 'inherit', ...opts });
+  c.on('error', () => void stop(1));
   children.push(c);
   return c;
 };
@@ -48,9 +51,9 @@ async function stop(code = 0) {
 process.on('SIGINT', () => void stop(0));
 process.on('SIGTERM', () => void stop(0));
 
-const emuArgs = ['firebase', 'emulators:start', '--project', PROJECT, '--only', 'auth,firestore', '--export-on-exit', DATA_DIR];
+const emuArgs = ['emulators:start', '--project', PROJECT, '--only', 'auth,firestore', '--export-on-exit', DATA_DIR];
 if (existsSync(DATA_DIR)) emuArgs.push('--import', DATA_DIR);
-const emu = run('npx', emuArgs);
+const emu = run('firebase', emuArgs);
 emu.on('exit', (code) => {
   if (!stopping) {
     console.error(`The emulators stopped unexpectedly (exit ${code}). Check Java and that ports 9099/8080/4000 are free.`);
@@ -69,12 +72,12 @@ const res = await seed({ projectId: PROJECT, authHost: '127.0.0.1:9099', fsHost:
 console.info(res.seeded ? 'Seeded synthetic demo data.' : 'Using your existing demo data.');
 
 if (preview) {
-  const build = run('npx', ['vite', 'build', '--mode', 'demo', '--outDir', 'dist-demo']);
+  const build = run('vite', ['build', '--mode', 'demo', '--outDir', 'dist-demo']);
   const code = await new Promise((r) => build.on('exit', r));
   if (code !== 0) await stop(1);
-  run('npx', ['vite', 'preview', '--mode', 'demo', '--outDir', 'dist-demo', '--port', '4173', '--strictPort']);
+  run('vite', ['preview', '--mode', 'demo', '--outDir', 'dist-demo', '--port', '4173', '--strictPort']);
 } else {
-  run('npx', ['vite', '--mode', 'demo', '--port', '5173', '--strictPort']);
+  run('vite', ['--mode', 'demo', '--port', '5173', '--strictPort']);
 }
 
 const url = preview ? 'http://localhost:4173' : 'http://localhost:5173';
